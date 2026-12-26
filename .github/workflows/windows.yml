@@ -1,0 +1,167 @@
+name: Windows CI
+
+on:
+  push:
+    paths: &windows_paths
+      - 'apps/**'
+      - 'assets/**'
+      - 'crates/**'
+      - '!apps/**/*.md'
+      - '!crates/**/*.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'about.toml'
+      - 'about.hbs'
+      - '.cargo/**'
+      - 'scripts/*-windows.ps1'
+      - 'scripts/games.txt'
+      - '.github/workflows/windows.yml'
+      - '.github/workflows/publish-release-assets.yml'
+  pull_request:
+    paths: *windows_paths
+  # Path filters do not apply to releases: every published release builds,
+  # checks the clean distribution and attaches it.
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      # Keeps the dependencies, including the SDL that sdl3-sys builds with
+      # CMake, between runs. The key covers Cargo.lock, the toolchain and
+      # .cargo/config.toml.
+      - uses: Swatinem/rust-cache@v2
+      # The release binary saves building cargo-about from source (~4 min).
+      # Its version must match $CargoAboutVersion in common-windows.ps1.
+      - name: Fetch and verify cargo-about
+        shell: pwsh
+        run: |
+          $name = 'cargo-about-0.9.3-x86_64-pc-windows-msvc'
+          $bundle = Join-Path $env:RUNNER_TEMP "$name.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz" -OutFile $bundle
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $bundle).Hash
+          if ($hash -ne '9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02') {
+            throw "The SHA-256 of $name.tar.gz is $hash."
+          }
+          # System32 bsdtar: Git's GNU tar would read C: as a remote host.
+          & "$env:SystemRoot\System32\tar.exe" -xzf $bundle -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Join-Path $env:RUNNER_TEMP $name >> $env:GITHUB_PATH
+      # The same scripts as a local build.
+      - name: Test
+        shell: pwsh
+        run: ./scripts/test-windows.ps1
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $archive = ./scripts/package-windows.ps1 | Select-Object -Last 1
+          "archive=$($archive.FullName)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc88air-windows-x64
+          path: ${{ steps.package.outputs.archive }}
+          if-no-files-found: error
+
+  clean-distribution:
+    name: Windows x64 clean distribution
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+    needs: windows
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pc88air-windows-x64
+      - name: Verify the ZIP and headless MCP
+        shell: pwsh
+        run: |
+          $archive = Get-Item 'pc88air-*-windows-x64.zip'
+          # The files sit in a folder named like the ZIP.
+          $folder = $archive.BaseName
+          $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
+          try {
+            # The same list as $Pc88DistributionFiles in scripts/common-windows.ps1,
+            # and the games in scripts/games.txt.
+            $required = @('pc88air.exe', 'MANUAL.md', 'LICENSE',
+              'THIRD-PARTY-LICENSES.txt',
+              'licenses/SDL3-LICENSE.txt', 'licenses/SDL3-version.txt',
+              'licenses/Shinonome-LICENSE.txt', 'games/88wars/88wars.d88',
+              'games/flappy88/flappy88.d88', 'games/luminas/LUMINAS.d88') |
+              ForEach-Object { "$folder/$_" }
+            $entries = $zip.Entries.FullName
+            # Exactly these files and the games' documents: no DLL, ROM or
+            # anything else slips in.
+            $unexpected = $entries | Where-Object { $_ -notin $required -and
+              ($_ -notlike "$folder/games/*" -or $_ -like '*.d88') }
+            if (($required | Where-Object { $_ -notin $entries }) -or $unexpected) {
+              throw 'The archive has missing or unexpected entries.'
+            }
+          } finally {
+            $zip.Dispose()
+          }
+          Get-FileHash -Algorithm SHA256 -LiteralPath $archive.FullName
+          "Archive size: $($archive.Length) bytes"
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath 'extracted'
+          Move-Item -LiteralPath "extracted/$folder" -Destination 'distribution'
+          $launcher = Resolve-Path 'distribution/pc88air.exe'
+          $rom = New-Item -ItemType Directory -Path 'test-rom'
+          [IO.File]::WriteAllBytes((Join-Path $rom.FullName 'N88.ROM'), [byte[]]@(0x76))
+          $request = '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+          $headless = $request | & $launcher mcp --rom-dir $rom.FullName
+          if ($LASTEXITCODE -ne 0 -or -not (($headless | ConvertFrom-Json).result.tools.name -contains 'status')) {
+            throw 'Headless MCP failed.'
+          }
+          exit 0
+      - name: Verify desktop startup on a clean runner
+        shell: pwsh
+        run: |
+          $env:SDL_VIDEO_DRIVER = 'windows'
+          & distribution/pc88air.exe --sdl-smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SDL_AUDIO_DRIVER = 'dummy'
+          $env:PC88AIR_STARTUP_TIMING = '1'
+          $log = Join-Path $env:RUNNER_TEMP 'distribution-startup.log'
+          $launcher = Start-Process -FilePath 'distribution/pc88air.exe' -ArgumentList '-romboot', '-romdir', 'test-rom' `
+            -WorkingDirectory (Get-Location).Path -WindowStyle Hidden -PassThru -RedirectStandardError $log
+          $desktop = $null
+          try {
+            $deadline = (Get-Date).AddSeconds(15)
+            do {
+              Start-Sleep -Milliseconds 100
+              $timing = Get-Content -LiteralPath $log -Raw
+            } until ($timing -match 'startup first_present' -or $launcher.HasExited -or (Get-Date) -ge $deadline)
+            $timing
+            if ($timing -notmatch 'startup input_ready' -or $timing -notmatch 'startup first_present') {
+              throw 'The packaged desktop did not present the synthetic guest.'
+            }
+            $desktopPath = (Resolve-Path 'distribution/pc88air.exe').Path
+            $desktop = Get-Process -Name 'pc88air' | Where-Object Path -eq $desktopPath
+            if (@($desktop).Count -ne 1 -or -not $desktop.CloseMainWindow() -or
+                -not $launcher.WaitForExit(10000) -or $launcher.ExitCode -ne 0) {
+              throw 'The packaged desktop did not exit cleanly.'
+            }
+          } finally {
+            if ($desktop -and -not $desktop.HasExited) { $desktop.Kill() }
+            if (-not $launcher.HasExited) { $launcher.Kill() }
+          }
+
+  publish-release:
+    name: Publish the Windows x64 release asset
+    if: github.event_name == 'release'
+    needs: clean-distribution
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-release-assets.yml
+    with:
+      artifact: pc88air-windows-x64

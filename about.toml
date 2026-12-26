@@ -1,0 +1,18 @@
+# cargo-about: licenses of the crates linked into pc88air, for the
+# THIRD-PARTY-LICENSES.txt shipped with each distribution. The packaging
+# scripts pass the target, so each platform lists only what it links.
+
+# Permissive licenses compatible with shipping PC88Air under MIT. For a crate
+# offered under several, the first one listed here is used, so MIT comes first.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Only crates compiled into the shipped binary need their notices.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace's own crates are PC88Air (see LICENSE), not third parties.
+private = { ignore = true }

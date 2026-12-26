@@ -1,0 +1,73 @@
+[workspace]
+members = [
+    "apps/pc88air",
+    "crates/pc88-app",
+    "crates/pc88-crtc",
+    "crates/pc88-d88",
+    "crates/pc88-dma",
+    "crates/pc88-fdc",
+    "crates/pc88-irq",
+    "crates/pc88-keyboard",
+    "crates/pc88-machine",
+    "crates/pc88-mcp",
+    "crates/pc88-opna",
+    "crates/pc88-pio",
+    "crates/pc88-rtc",
+    "crates/pc88-sdl",
+    "crates/pc88-storage",
+    "crates/pc88-time",
+    "crates/pc88-usart",
+    "crates/pc88-video",
+    "crates/pc88-z80",
+]
+resolver = "3"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT"
+publish = false
+
+[workspace.metadata]
+# CFBundleVersion of PC88Air.app and the last part of pc88air.exe's file
+# version. Raise it by one for every release.
+build-number = 1
+
+[workspace.dependencies]
+bincode = "=2.0.1"
+# SDL is built from the pinned sdl3-src (SDL 3.4.22, checksum in Cargo.lock)
+# with CMake and linked statically on every OS, so nothing loads at run time.
+sdl3 = { version = "=0.23.0", default-features = false, features = ["build-from-source-static"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
+# Keep the emulator crates at full speed and limit dependency code size.
+[profile.release.package."*"]
+opt-level = "s"
+
+# Transport and schema handling are outside the emulation loop.
+[profile.release.package.pc88-mcp]
+opt-level = "z"
+
+# Filesystem operations run when loading or saving media and ROMs.
+[profile.release.package.pc88-storage]
+opt-level = "z"
+
+# CLI parsing and launch code run only during startup. A package's own profile
+# does not inherit `strip`, and this package links the executable.
+[profile.release.package.pc88air]
+opt-level = "z"
+strip = "symbols"
+
+# Release code with symbols, for sampling profilers and `cargo bloat`.
+[profile.profiling]
+inherits = "release"
+strip = "none"
+debug = "line-tables-only"

@@ -1,0 +1,13 @@
+[env]
+# The oldest macOS that PC88Air supports, on Apple silicon and Intel alike.
+# Rust and the statically linked SDL, which sdl3-sys builds with CMake, both
+# read it, so their objects target the same version. Info.plist's
+# LSMinimumSystemVersion in build-macos.sh must match. Other OSes ignore it.
+MACOSX_DEPLOYMENT_TARGET = "12.0"
+
+# 32-bit ARM Linux is cross-compiled (scripts/*-linux.sh armhf). Cortex-A7 is
+# the CPU of the Raspberry Pi 2, the oldest supported one: it has NEON and,
+# unlike the target's baseline, hardware integer division.
+[target.armv7-unknown-linux-gnueabihf]
+linker = "arm-linux-gnueabihf-gcc"
+rustflags = ["-C", "target-cpu=cortex-a7"]

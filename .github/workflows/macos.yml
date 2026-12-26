@@ -1,0 +1,115 @@
+name: macOS CI
+
+on:
+  push:
+    paths: &macos_paths
+      - 'apps/**'
+      - 'assets/**'
+      - 'crates/**'
+      - '!apps/**/*.md'
+      - '!crates/**/*.md'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'about.toml'
+      - 'about.hbs'
+      - '.cargo/**'
+      - 'scripts/*-macos.sh'
+      - 'scripts/sdl-license.sh'
+      - 'scripts/fetch-games.sh'
+      - 'scripts/games.txt'
+      - '.github/workflows/macos.yml'
+      - '.github/workflows/publish-release-assets.yml'
+  pull_request:
+    paths: *macos_paths
+  # Path filters do not apply to releases: every published release builds,
+  # checks the distribution and attaches it.
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The same scripts as a local build: test-macos.sh, build-macos.sh and
+  # package-macos.sh. Each architecture builds natively on its own runner
+  # (both macOS 26 with the same default Xcode) and ships on its own.
+  macos:
+    name: macOS ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: apple-silicon
+            runner: macos-26
+          - arch: intel
+            runner: macos-26-intel
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # Keeps the dependencies, including the SDL that sdl3-sys builds with
+      # CMake, between runs. The key covers Cargo.lock, the toolchain and
+      # .cargo/config.toml.
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: scripts/test-macos.sh
+      # The release binary saves building cargo-about from source (~4 min).
+      # There is none for Intel Macs, so that job builds it once and caches it.
+      # Its version must match cargo_about_version in build-macos.sh.
+      - name: Fetch and verify cargo-about
+        if: matrix.arch == 'apple-silicon'
+        run: |
+          set -euo pipefail
+          name=cargo-about-0.9.3-aarch64-apple-darwin
+          curl -fsSL -o "$RUNNER_TEMP/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz"
+          echo "45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349  $RUNNER_TEMP/$name.tar.gz" |
+            shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+      - name: Restore cargo-about
+        if: matrix.arch == 'intel'
+        id: about-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cargo-about
+          key: cargo-about-0.9.3-x86_64-apple-darwin-${{ hashFiles('rust-toolchain.toml') }}
+      - name: Build cargo-about
+        if: matrix.arch == 'intel' && steps.about-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --version 0.9.3 --locked --features cli --root "$RUNNER_TEMP/cargo-about"
+      - name: Put cargo-about on PATH
+        if: matrix.arch == 'intel'
+        run: echo "$RUNNER_TEMP/cargo-about/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: scripts/build-macos.sh
+      - name: Package
+        run: scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pc88air-macos-${{ matrix.arch }}
+          path: dist/pc88air-*-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish-apple-silicon:
+    name: Publish the macOS Apple silicon release asset
+    if: github.event_name == 'release'
+    needs: macos
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-release-assets.yml
+    with:
+      artifact: pc88air-macos-apple-silicon
+
+  publish-intel:
+    name: Publish the macOS Intel release asset
+    if: github.event_name == 'release'
+    needs: macos
+    permissions:
+      contents: write
+    uses: ./.github/workflows/publish-release-assets.yml
+    with:
+      artifact: pc88air-macos-intel

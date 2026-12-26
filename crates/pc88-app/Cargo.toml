@@ -1,0 +1,21 @@
+[package]
+name = "pc88-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bincode.workspace = true
+flate2 = "=1.1.11"
+sha2 = "=0.10.9"
+png = "0.18"
+encoding_rs = "0.8"
+pc88-machine = { path = "../pc88-machine" }
+
+[dev-dependencies]
+pc88-storage = { path = "../pc88-storage" }
+
+[lints]
+workspace = true

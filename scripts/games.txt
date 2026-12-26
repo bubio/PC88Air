@@ -1,0 +1,8 @@
+# The games that the distributions bundle, from https://pc88-games.bubio.workers.dev.
+# package-<os> puts each ZIP, with its documents, in games/<name>/. When a game
+# is updated on the site, replace its SHA-256 here.
+#
+# name    SHA-256 of the ZIP                                                URL
+88wars    a2724970a19af34ab0e2b6e0ba2d6110d7861b4ab14995c3cbaa272b23e0338c  https://pc88-games.bubio.workers.dev/downloads/88wars.zip
+flappy88  b3b3315e24a820b197d6ab2ba51d3a18593ade67c91f1f1789c33ab64aa1146c  https://pc88-games.bubio.workers.dev/downloads/flappy88.zip
+luminas   f39f3b3ca76109f33b1e52afbd8c5ca70b08d54ac6a837d23f9041c0b9e26865  https://pc88-games.bubio.workers.dev/downloads/luminas.zip

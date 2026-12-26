@@ -1,0 +1,24 @@
+PC88Air third-party licenses
+
+pc88air includes the following Rust crates. Each license below is followed by
+the crates distributed under it. LICENSE covers PC88Air, the app icon,
+the six built-in rhythm samples and the original 8x8 ANK font (MIT).
+See licenses/Shinonome-LICENSE.txt for Shinonome glyphs and
+licenses/SDL3-LICENSE.txt for SDL3.
+
+{{#each overview}}
+- {{{name}}}: {{count}} crate(s)
+{{/each}}
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}
