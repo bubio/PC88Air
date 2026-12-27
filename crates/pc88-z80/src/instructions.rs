@@ -173,6 +173,19 @@ impl State {
         );
     }
 
+    fn inc_dec(&mut self, value: u8, decrement: bool) -> u8 {
+        let (result, flags) = arithmetic8(value, 1, 0, decrement);
+        self.set_f((flags & !C) | (self.f() & C));
+        result
+    }
+
+    fn rotate_a(&mut self, operation: u8) {
+        let f = self.f();
+        let (result, carry) = rotate(operation, self.a(), f & C);
+        self.set_a(result);
+        self.set_f(f & (S | Z | PV) | (result & XY) | carry);
+    }
+
     fn step_pair(&mut self, pair: u8, index: Option<Index>, decrement: bool) {
         let value = self.pair(pair, index);
         self.set_pair(
@@ -248,13 +261,37 @@ impl Z80 {
         &mut self,
         limit: u64,
         read: impl Fn(u16) -> u8,
+        step: impl FnMut(u64),
+    ) -> Option<u64> {
+        self.run_registers_with::<false>(limit, read, step, &mut PolledPort::default())
+    }
+
+    /// Like `run_registers`, but `IN A,(n)` can read `poll` without stopping.
+    /// A loop that only waits for it, or counts down meanwhile, is skipped
+    /// without its `step`s.
+    pub fn run_registers_polling(
+        &mut self,
+        limit: u64,
+        read: impl Fn(u16) -> u8,
+        step: impl FnMut(u64),
+        poll: &mut PolledPort,
+    ) -> Option<u64> {
+        self.run_registers_with::<true>(limit, read, step, poll)
+    }
+
+    fn run_registers_with<const POLLS: bool>(
+        &mut self,
+        limit: u64,
+        read: impl Fn(u16) -> u8,
         mut step: impl FnMut(u64),
+        poll: &mut PolledPort,
     ) -> Option<u64> {
         if !self.at_instruction_boundary() || self.halted || self.nmi_pending || self.irq_asserted {
             return None;
         }
         let mut state = State::from_cpu(self);
         let mut t = self.t_states;
+        let mut waiting = WaitingLoop::<POLLS>::default();
         // A taken JR is the longest supported instruction. Near a deadline
         // the ordinary cycle path can suspend partway through it.
         while limit.saturating_sub(t) >= 12 {
@@ -266,6 +303,20 @@ impl Z80 {
             let mut refresh = 1;
             let mut cycles = 4;
             let flags = match op {
+                0xdb if POLLS
+                    && let low = read(next)
+                    && low == poll.port
+                    && t + 11 < poll.until =>
+                {
+                    state.in_a(u16::from_be_bytes([state.a(), low]), poll.value);
+                    poll.reads = poll.reads.wrapping_add(1);
+                    waiting.uses(A);
+                    next = next.wrapping_add(1);
+                    step(t + 4);
+                    step(t + 7);
+                    cycles = 11;
+                    false
+                }
                 0xdb => {
                     if t != self.t_states {
                         state.commit(self);
@@ -284,16 +335,45 @@ impl Z80 {
                     return Some(t);
                 }
                 0x00 => false,
+                0x04..=0x3d if (z == 4 || z == 5) && y != 6 => {
+                    let value = state.inc_dec(state.reg8(y, None), z == 5);
+                    state.set_reg8(y, None, value);
+                    if z == 5 {
+                        waiting.decrements(y);
+                    } else {
+                        waiting.uses(y);
+                    }
+                    true
+                }
+                0x07 | 0x0f | 0x17 | 0x1f => {
+                    state.rotate_a(y);
+                    waiting.uses(A);
+                    true
+                }
+                0xc6..=0xfe if z == 6 => {
+                    state.alu(y, read(next));
+                    waiting.uses(A);
+                    next = next.wrapping_add(1);
+                    step(t + 4);
+                    cycles = 7;
+                    true
+                }
                 0x40..=0x7f if y != 6 && z != 6 => {
+                    waiting.uses(y);
+                    waiting.uses(z);
                     state.set_reg8(y, None, state.reg8(z, None));
                     false
                 }
                 0x80..=0xbf if z != 6 => {
+                    waiting.uses(A);
+                    waiting.uses(z);
                     state.alu(y, state.reg8(z, None));
                     true
                 }
                 0x03..=0x3b if z == 3 => {
                     state.step_pair(y >> 1, None, y & 1 != 0);
+                    waiting.uses(y);
+                    waiting.uses(y ^ 1);
                     step(t + 4);
                     cycles = 6;
                     false
@@ -304,6 +384,7 @@ impl Z80 {
                         break;
                     }
                     let value = state.reg8(code & 7, None);
+                    waiting.uses(code & 7);
                     state.test_bit((code >> 3) & 7, value, value);
                     next = next.wrapping_add(1);
                     refresh = 2;
@@ -332,12 +413,119 @@ impl Z80 {
             state.reg.r = (state.reg.r & 0x80) | (state.reg.r.wrapping_add(refresh) & 0x7f);
             t += cycles;
             step(t);
+            if POLLS && flags {
+                waiting.counter_set_flags = op & 0xc7 == 0x05;
+            }
+            if POLLS && next <= pc {
+                waiting.skip(&mut state, &mut t, limit, poll);
+            }
         }
         if t != self.t_states {
             state.commit(self);
             self.t_states = t;
         }
         None
+    }
+}
+
+/// A port that `Z80::run_registers` can read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolledPort {
+    pub port: u8,
+    pub value: u8,
+    /// The first T-state at which its value may have changed.
+    pub until: u64,
+    /// Reads made, including those of skipped passes.
+    pub reads: u32,
+}
+
+/// Register code of A.
+const A: u8 = 7;
+
+/// Recognizes a loop that `Z80::run_registers` can skip: each pass leaves the
+/// same state, except for one register that it only decrements. Without
+/// `POLLS` it costs nothing.
+#[derive(Default)]
+struct WaitingLoop<const POLLS: bool> {
+    previous: Option<Pass>,
+    /// Registers used since then other than by DEC, one bit per code.
+    used: u8,
+    /// The latest register that DEC changed.
+    counter: Option<u8>,
+    /// Whether the flags, except carry, come from the latest DEC.
+    counter_set_flags: bool,
+}
+
+/// Where a pass ended, after a backward jump.
+#[derive(Clone, Copy)]
+struct Pass {
+    /// Without R, which changes on every pass.
+    state: State,
+    refresh: u8,
+    t_states: u64,
+    reads: u32,
+}
+
+impl<const POLLS: bool> WaitingLoop<POLLS> {
+    fn uses(&mut self, register: u8) {
+        if POLLS {
+            self.used |= 1 << register;
+        }
+    }
+
+    fn decrements(&mut self, register: u8) {
+        if POLLS {
+            self.counter = Some(register);
+        }
+    }
+
+    /// Called after a backward jump. Skips the passes that end by `limit` and
+    /// before the counter reaches zero. The conditions of JR test only Z and
+    /// C: DEC keeps C, and leaves Z clear until then.
+    fn skip(&mut self, state: &mut State, t: &mut u64, limit: u64, poll: &mut PolledPort) {
+        let now = Pass {
+            state: state.without_refresh(),
+            refresh: state.reg.r,
+            t_states: *t,
+            reads: poll.reads,
+        };
+        let used = std::mem::take(&mut self.used);
+        let counter = self.counter.take();
+        let Some(before) = self.previous.replace(now) else {
+            return;
+        };
+        let limit = limit.min(poll.until.saturating_sub(1));
+        let mut passes = limit.saturating_sub(*t) / (*t - before.t_states);
+        if before.state != now.state {
+            let Some(register) = counter.filter(|r| self.counter_set_flags && used & (1 << r) == 0)
+            else {
+                return;
+            };
+            let left = state.reg8(register, None);
+            let mut expected = before.state;
+            expected.set_reg8(register, None, left);
+            expected.set_f((before.state.f() & (Z | C)) | (state.f() & !(Z | C)));
+            expected.flags_written = state.flags_written;
+            if expected != now.state || before.state.reg8(register, None) != left.wrapping_add(1) {
+                return;
+            }
+            passes = passes.min(u64::from(left.saturating_sub(1)));
+            if passes == 0 {
+                return;
+            }
+            // Repeat the last DEC for its flags.
+            let value = state.inc_dec(left - passes as u8 + 1, true);
+            state.set_reg8(register, None, value);
+            state.flags_written = now.state.flags_written;
+        }
+        let refresh = now.refresh.wrapping_sub(before.refresh);
+        let refresh = now.refresh.wrapping_add(refresh.wrapping_mul(passes as u8));
+        state.reg.r = (now.refresh & 0x80) | (refresh & 0x7f);
+        *t += passes * (now.t_states - before.t_states);
+        let reads = now.reads.wrapping_sub(before.reads);
+        poll.reads = poll.reads.wrapping_add(reads.wrapping_mul(passes as u32));
+        // The next pass is compared with this one.
+        self.previous = None;
     }
 }
 
@@ -701,10 +889,10 @@ impl<S: CycleSink> Execute<'_, S> {
                     let address = self.memory_operand(index)?;
                     let value = self.read(address)?;
                     self.idle(1)?;
-                    let value = self.inc_dec(value, z == 5);
+                    let value = self.state.inc_dec(value, z == 5);
                     self.write(address, value)?;
                 } else {
-                    let value = self.inc_dec(self.state.reg8(y, index), z == 5);
+                    let value = self.state.inc_dec(self.state.reg8(y, index), z == 5);
                     self.state.set_reg8(y, index, value);
                 }
             }
@@ -866,22 +1054,12 @@ impl<S: CycleSink> Execute<'_, S> {
         Ok(())
     }
 
-    fn inc_dec(&mut self, value: u8, decrement: bool) -> u8 {
-        let (result, flags) = arithmetic8(value, 1, 0, decrement);
-        self.state.set_f((flags & !C) | (self.state.f() & C));
-        result
-    }
-
     fn accumulator(&mut self, operation: u8) {
         let a = self.state.a();
         let f = self.state.f();
         let preserved = f & (S | Z | PV);
         match operation {
-            0..=3 => {
-                let (result, carry) = rotate(operation, a, f & C);
-                self.state.set_a(result);
-                self.state.set_f(preserved | (result & XY) | carry);
-            }
+            0..=3 => self.state.rotate_a(operation),
             4 => {
                 let (result, half, carry) = daa(a, f);
                 self.state.set_a(result);

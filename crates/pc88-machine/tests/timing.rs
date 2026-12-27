@@ -358,6 +358,65 @@ fn disk_firmware_receives_seek_irq_at_halt_without_losing_sense_status() {
 }
 
 #[test]
+fn a_sub_cpu_countdown_sees_every_pio_change_on_the_same_read() {
+    // Count down B while port C stays the same, and count the timeouts in L.
+    // On a change, add R to H, which tells the reads apart.
+    let wait = [
+        0x3e, 0x9b, 0xd3, 0xff, // all ports are inputs
+        0x06, 0x00, // LD B,0
+        0xdb, 0xfe, 0xba, 0x20, 0x06, // IN A,(FEh) / CP D / JR NZ,changed
+        0x05, 0x20, 0xf8, 0x2c, 0x18, 0xf3, // DEC B / JR NZ / INC L / JR
+        0x57, 0xed, 0x5f, 0x84, 0x67, // LD D,A / LD A,R / ADD A,H / LD H,A
+        0xdd, 0x23, // INC IX
+    ];
+    let on_change: [&[u8]; 3] = [
+        &[0x18, 0xea],
+        // Write and read back memory.
+        &[
+            0x7c, 0x32, 0x00, 0x50, 0x3a, 0x00, 0x50, 0x67, 0x18, 0xe2, // via (5000h)
+        ],
+        // Recalibrate a drive and wait for its interrupt.
+        &[
+            0x3e, 0x07, 0xd3, 0xfb, 0xaf, 0xd3, 0xfb, 0xfb, 0x76, 0x3e, 0x08, 0xd3, 0xfb, 0xdb,
+            0xfb, 0xdb, 0xfb, 0xf3, 0x18, 0xd8,
+        ],
+    ];
+    // Between the changes, the main CPU leaves the PIO alone or reads it.
+    let between: [&[u8]; 3] = [&[], &[0xdb, 0xfe], &[0xdb, 0xfd, 0x32, 0x00, 0x90]];
+    // Count the reads in memory instead, and add the count to E on a change.
+    let count_reads = vec![
+        0x3e, 0x9b, 0xd3, 0xff, 0x21, 0x01, 0x50, // LD HL,5001h
+        0x34, 0xdb, 0xfe, 0xba, 0x28, 0xfa, // INC (HL) / IN A,(FEh) / CP D / JR Z
+        0x57, 0x7e, 0x83, 0x5f, // LD D,A / LD A,(HL) / ADD A,E / LD E,A
+        0xdd, 0x23, 0x18, 0xf2, // INC IX / JR
+    ];
+    let subs = on_change.map(|on_change| [&wait[..], on_change].concat());
+    for (sub, minimum) in subs.into_iter().chain([count_reads]).zip([5, 5, 2, 5]) {
+        for between in between {
+            for (outer, inner) in [(1, 3), (1, 200), (9, 0)] {
+                let mut main = vec![0x3e, 0x80, 0xd3, 0xff]; // all ports are outputs
+                main.extend([0x14, 0x7a, 0xd3, 0xfe]); // INC D / LD A,D / OUT (FEh),A
+                main.extend(between);
+                main.extend([0x0e, outer, 0x06, inner, 0x10, 0xfe, 0x0d, 0x20, 0xf9]);
+                main.extend([0x18, (4 - (main.len() as i32 + 2)) as u8]);
+                for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+                    let machine = assert_matches_single_steps(
+                        &main,
+                        &sub,
+                        clock,
+                        BasicMode::V2,
+                        &[],
+                        &[9_999, 60_000, 400_000],
+                    );
+                    let changes = machine.sub_cpu().unwrap().registers.ix;
+                    assert!(changes >= minimum, "{changes} {outer} {inner}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_irq_raised_before_the_sub_cpu_halts_wakes_it_at_once() {
     // DISK.ROM waits for a command with EI / HALT. The IRQ may already be up
     // when the CPU, running ahead, reaches the HALT.

@@ -5,8 +5,8 @@ pub mod disassemble;
 mod instructions;
 
 use bus::{BusCycle, BusError, BusRequest, BusResponse, CycleSink, NoSink};
-pub use instructions::InstructionStart;
 use instructions::{Access, Instruction, State};
+pub use instructions::{InstructionStart, PolledPort};
 
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InterruptMode {
@@ -26,7 +26,7 @@ enum Decode {
     Nmi,
 }
 
-#[derive(bincode::Encode, bincode::Decode, Debug, Default)]
+#[derive(bincode::Encode, bincode::Decode, Clone, Debug, Default)]
 enum Phase {
     #[default]
     Boundary,
@@ -82,7 +82,7 @@ pub enum Fetch {
 }
 
 /// A Z80's CPU-local state, independent of the machine bus.
-#[derive(bincode::Encode, bincode::Decode, Debug, Default)]
+#[derive(bincode::Encode, bincode::Decode, Clone, Debug, Default)]
 pub struct Z80 {
     pub registers: Registers,
     pub iff1: bool,
@@ -913,6 +913,116 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn skipped_polling_loops_match_the_cycle_path() {
+        const BODY: [&[u8]; 24] = [
+            &[0xdb, 0xfe],
+            &[0xdb, 0xfe],
+            &[0xcb, 0x5f],
+            &[0xcb, 0x40],
+            &[0x05],
+            &[0x05],
+            &[0x25],
+            &[0x3d],
+            &[0x04],
+            &[0x47],
+            &[0x78],
+            &[0x80],
+            &[0x88],
+            &[0xb8],
+            &[0x0b],
+            &[0x0f],
+            &[0x17],
+            &[0xe6, 0x08],
+            &[0xce, 0x01],
+            &[0xb7],
+            &[0x00],
+            &[0x28, 0x01],
+            &[0x20, 0x00],
+            &[0x38, 0x01],
+        ];
+        let mut rng = Rng(0x88);
+        let mut skipped = 0;
+        for seed in 0..2_000 {
+            let mut code = Vec::new();
+            for _ in 0..=rng.byte() % 3 {
+                let start = code.len();
+                for _ in 0..rng.byte() % 5 {
+                    code.extend_from_slice(BODY[usize::from(rng.byte()) % BODY.len()]);
+                }
+                // Mostly DEC B / JR NZ.
+                if !rng.byte().is_multiple_of(4) {
+                    code.push(0x05);
+                }
+                let jump = [0x20, 0x20, 0x20, 0x28, 0x30, 0x38, 0x18][usize::from(rng.byte()) % 7];
+                let back = start as i32 - (code.len() as i32 + 2);
+                code.extend([jump, back as u8]);
+            }
+            code.extend([0x18, (-(code.len() as i32 + 2)) as u8]);
+            let read = |pc: u16| code.get(usize::from(pc)).copied().unwrap_or(0);
+            let value = rng.byte();
+            let mut fast = Z80 {
+                registers: Registers {
+                    af: rng.word(),
+                    bc: rng.word(),
+                    de: rng.word(),
+                    hl: rng.word(),
+                    r: rng.byte(),
+                    ..Registers::default()
+                },
+                ..Z80::default()
+            };
+            let mut reference = fast.clone();
+            for _ in 0..3 {
+                let limit = fast.t_states() + 1 + u64::from(rng.word() % 20_000);
+                let mut steps = 0;
+                let mut poll = PolledPort {
+                    port: 0xfe,
+                    value,
+                    until: u64::MAX,
+                    reads: 0,
+                };
+                let port_start = fast.run_registers_polling(limit, read, |_| steps += 1, &mut poll);
+                assert_eq!(port_start, None);
+                assert!(fast.t_states() <= limit);
+                // A jump into an operand can reach an unsupported opcode.
+                assert!(
+                    limit - fast.t_states() < 12
+                        || matches!(read(fast.registers.pc), 0x01 | 0x08 | 0xc0..=0xff),
+                    "seed {seed}: stopped at {:02x}",
+                    read(fast.registers.pc)
+                );
+                let (mut cycles, mut reads) = (0, 0);
+                while reference.t_states() < fast.t_states() {
+                    let request = reference.request_cycle().unwrap();
+                    let response = match request.cycle() {
+                        BusCycle::OpcodeFetch(a) | BusCycle::MemoryRead(a) => {
+                            BusResponse::Read(read(a))
+                        }
+                        BusCycle::IoRead(_) => {
+                            reads += 1;
+                            BusResponse::Read(value)
+                        }
+                        BusCycle::Internal => BusResponse::Written,
+                        other => panic!("unexpected {other:?}"),
+                    };
+                    reference.complete_cycle(request, response).unwrap();
+                    cycles += 1;
+                }
+                assert!(reference.at_instruction_boundary());
+                assert_eq!(fast.t_states(), reference.t_states(), "seed {seed}");
+                assert_eq!(poll.reads, reads, "seed {seed}");
+                assert_eq!(
+                    State::from_cpu(&fast),
+                    State::from_cpu(&reference),
+                    "seed {seed}: {code:02x?}"
+                );
+                skipped += u32::from(steps * 4 < cycles);
+            }
+        }
+        assert!(skipped > 2_000, "too few programs skip: {skipped}");
     }
 
     fn opcode_digest(in_place: bool) -> u64 {

@@ -815,6 +815,20 @@ impl<M: Media> Bus<M> {
         }
     }
 
+    /// The disk CPU's port FEh, if only the main CPU's own accesses to the PIO
+    /// can change it.
+    pub(crate) fn sub_pio_status(&self) -> u8 {
+        self.pio.status(Side::Sub)
+    }
+
+    pub(crate) fn sub_poll_boundary(&self) -> bool {
+        self.pio.at_poll_boundary(Side::Sub)
+    }
+
+    pub(crate) fn set_sub_poll_boundary(&mut self, next: bool) {
+        self.pio.set_poll_boundary(Side::Sub, next);
+    }
+
     fn drive_timing_visible(&self) -> bool {
         self.drive_busy(0) || self.drive_busy(1) || self.media.needs_idle_notification()
     }
