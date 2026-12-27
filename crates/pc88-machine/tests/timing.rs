@@ -358,6 +358,34 @@ fn disk_firmware_receives_seek_irq_at_halt_without_losing_sense_status() {
 }
 
 #[test]
+fn an_irq_raised_before_the_sub_cpu_halts_wakes_it_at_once() {
+    // DISK.ROM waits for a command with EI / HALT. The IRQ may already be up
+    // when the CPU, running ahead, reaches the HALT.
+    let main = [0x23, 0x18, 0xfd]; // INC HL / JR
+    for delay in [1, 40, 160] {
+        let sub = [
+            &[0x31, 0x00, 0x60, 0x3e, 0x07, 0xd3, 0xfb, 0xaf, 0xd3, 0xfb][..], // recalibrate
+            &[0x06, delay, 0x10, 0xfe, 0x23, 0x23],                            // wait
+            &[0xfb, 0x76, 0x13],                                               // EI / HALT / INC DE
+            &[0x3e, 0x08, 0xd3, 0xfb, 0xdb, 0xfb, 0xdb, 0xfb],                 // sense interrupt
+            &[0xf3, 0x18, 0xe3],                                               // DI / JR
+        ]
+        .concat();
+        for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+            let machine = assert_matches_single_steps(
+                &main,
+                &sub,
+                clock,
+                BasicMode::V2,
+                &[],
+                &[9_999, 60_000, 200_000],
+            );
+            assert!(machine.sub_cpu().unwrap().registers.de > 3, "{delay}");
+        }
+    }
+}
+
+#[test]
 fn retrace_text_dma_fetches_without_holding_the_main_bus() {
     for (basic, fetch_ticks) in [
         (BasicMode::V2, 8),
@@ -516,6 +544,7 @@ fn assert_matches_single_steps(
         assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
         if let (Some(fast), Some(stepped)) = (fast.sub_cpu(), stepped.sub_cpu()) {
             assert_eq!(fast.registers, stepped.registers);
+            assert_eq!(fast.t_states(), stepped.t_states());
         }
         for address in 0x9000..=0x90ff {
             assert_eq!(

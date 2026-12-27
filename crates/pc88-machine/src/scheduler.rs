@@ -171,19 +171,20 @@ impl Slot {
                     return Ok(());
                 }
             }
-            let irq = match side {
+            let irq = |cpu: &Z80| match side {
                 Cpu::Main => line,
                 // The disk firmware receives the IM 0 NOP after entering HALT.
                 Cpu::Sub => cpu.halted() && line,
             };
             if self.pending.is_none() {
-                cpu.set_irq_line(irq);
+                cpu.set_irq_line(irq(cpu));
                 if let Some(start) = cpu.run_instructions(&mut ahead) {
                     self.instruction_started_at = start.t_states;
                     self.instruction_pc = start.pc;
                 }
             }
-            self.request(cpu, irq, |cpu| cpu.try_fetch_with(&mut ahead))?;
+            // The CPU may have halted just now.
+            self.request(cpu, irq(cpu), |cpu| cpu.try_fetch_with(&mut ahead))?;
             let Some(request) = self.pending else {
                 continue;
             };
