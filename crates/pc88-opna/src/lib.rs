@@ -285,6 +285,12 @@ impl Opna {
         }
     }
 
+    /// Whether the main status register stays the same until the next flag
+    /// change or register write. The busy flag also clears with time.
+    pub fn main_status_is_stable(&self) -> bool {
+        self.busy_ticks == 0
+    }
+
     fn mark_fm_busy(&mut self, address: u8, chip_clocks: u128) {
         if !(0x21..=0xb6).contains(&address) {
             return;

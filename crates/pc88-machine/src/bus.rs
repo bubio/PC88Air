@@ -45,9 +45,10 @@ pub(crate) struct Deadlines {
     pub(crate) track_drives: bool,
     /// A device event. The scheduler ends a CPU step here.
     pub(crate) boundary: GuestTick,
-    /// The earliest sound-chip flag change. The step that reaches it catches
-    /// up at its end, where the per-cycle schedule also raised the IRQ.
-    pub(crate) sound_flags: GuestTick,
+    /// The earliest change of a sound-chip flag or of the calendar's output
+    /// on port 40h. The step that reaches it catches up at its end, where the
+    /// per-cycle schedule also raised the IRQ.
+    pub(crate) input_change: GuestTick,
 }
 
 #[derive(bincode::Encode, bincode::Decode, Debug)]
@@ -405,6 +406,31 @@ impl<M: Media> Bus<M> {
             let offset = self.ram_address(address);
             self.main_ram[offset] = value;
         }
+    }
+
+    /// Whether a write would leave every byte of main and text RAM as it is.
+    pub(crate) fn already_holds(&self, address: u16, value: u8) -> bool {
+        if address < 0x8000
+            && let Some(current) = self
+                .ext_ram
+                .as_ref()
+                .and_then(|ram| ram.write_target(address))
+        {
+            return current == value;
+        }
+        if address >= 0xc000 && self.graphics_selected() {
+            return true;
+        }
+        if self.text_selected(address) {
+            return self.text_ram[usize::from(address - 0xf000)] == value;
+        }
+        self.main_ram[self.ram_address(address)] == value
+    }
+
+    /// Whether reading this main-CPU port has no side effect and returns the
+    /// same value until the next deadline.
+    pub(crate) fn is_stable_status(&self, port: u16) -> bool {
+        is_status_port(port) && (port as u8 != 0x44 || self.opna.main_status_is_stable())
     }
 
     pub(crate) fn read_sub(&self, address: u16) -> u8 {
@@ -783,7 +809,9 @@ impl<M: Media> Bus<M> {
         Deadlines {
             track_drives,
             boundary: after(Some(self.device_delta(track_drives))),
-            sound_flags: after(self.opna.ticks_until_flag_change()),
+            input_change: after(self.opna.ticks_until_flag_change()).min(after(
+                self.rtc.as_ref().and_then(Rtc::ticks_until_data_out_change),
+            )),
         }
     }
 
@@ -810,12 +838,15 @@ impl<M: Media> Bus<M> {
             .map_or(u64::MAX, |cycles| {
                 cycles.saturating_sub(self.sub_clock.remainder()).max(1)
             });
-        let periodic = (GUEST_HZ - self.clock_600.remainder()).div_ceil(600);
+        // This runs at every synchronization, and 32-bit hosts divide `u64`
+        // slowly. The remainder is below GUEST_HZ, which fits in `u32`.
+        const { assert!(GUEST_HZ <= u32::MAX as u64) };
+        let periodic = ((GUEST_HZ - self.clock_600.remainder()) as u32).div_ceil(600);
         self.crtc
             .ticks_until_scanline()
             .min(dma)
             .min(fdc)
-            .min(periodic)
+            .min(u64::from(periodic))
     }
 
     pub(crate) fn advance_to_boundary(
@@ -921,7 +952,9 @@ impl<M: Media> Bus<M> {
         self.dma_next.is_some()
     }
 
-    fn flush_text_dma(&mut self, through: GuestTick) {
+    /// Fetches the text bytes due by `through`, which may be ahead of the
+    /// other devices. Nothing else reads them before the next scanline.
+    pub(crate) fn flush_text_dma(&mut self, through: GuestTick) {
         while let Some(at) = self.dma_next
             && at <= through
         {
@@ -1009,6 +1042,12 @@ impl<M: Media> Bus<M> {
                 0
             }
     }
+}
+
+/// Main-CPU ports that only report keys, the calendar, sound flags or the
+/// CRTC. Port 40h changes at a scanline or with the calendar's output.
+pub(crate) fn is_status_port(port: u16) -> bool {
+    matches!(port as u8, 0..=0x0e | 0x40 | 0x44 | 0x51)
 }
 
 fn pio_port(port: u8) -> Port {

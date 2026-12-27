@@ -1,5 +1,5 @@
-use crate::bus::{BusCycle, BusRequest, BusResponse, CycleSink};
-use crate::{InterruptMode, Registers, Z80};
+use crate::bus::{BusCycle, BusRequest, BusResponse, CycleSink, LoopPoint};
+use crate::{Decode, InterruptMode, Phase, Registers, Z80};
 
 const C: u8 = 1;
 const N: u8 = 2;
@@ -71,7 +71,18 @@ impl State {
         }
     }
 
-    pub fn commit(self, cpu: &mut Z80) {
+    pub fn commit(mut self, cpu: &mut Z80) {
+        self.end_instruction();
+        self.store(cpu);
+    }
+
+    /// Settles Q, which SCF and CCF read, for the instruction that follows.
+    fn end_instruction(&mut self) {
+        self.q = if self.flags_written { self.f() } else { 0 };
+        self.flags_written = false;
+    }
+
+    fn store(self, cpu: &mut Z80) {
         cpu.registers = self.reg;
         cpu.iff1 = self.iff1;
         cpu.iff2 = self.iff2;
@@ -79,7 +90,7 @@ impl State {
         cpu.halted = self.halted;
         cpu.inhibit_irq = self.inhibit_irq;
         cpu.wz = self.wz;
-        cpu.q = if self.flags_written { self.f() } else { 0 };
+        cpu.q = self.q;
     }
 
     fn a(self) -> u8 {
@@ -269,8 +280,7 @@ impl Z80 {
                     self.t_states = t + 7;
                     self.responses.push(BusResponse::Read(low));
                     self.next_access = Some(Access::new(BusCycle::IoRead(port), 4));
-                    self.phase =
-                        super::Phase::Execute(Instruction::Base(op, None), State::from_cpu(self));
+                    self.phase = Phase::Execute(Instruction::Base(op, None), State::from_cpu(self));
                     return Some(t);
                 }
                 0x00 => false,
@@ -331,46 +341,136 @@ impl Z80 {
     }
 }
 
-/// The result of one run, and where the CPU's T-state count got to.
-pub(crate) struct Outcome {
-    pub result: Pending<State>,
+/// Where an instruction began.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstructionStart {
     pub t_states: u64,
+    pub pc: u16,
+}
+
+impl Z80 {
+    /// Executes whole instructions while the sink performs their cycles. The
+    /// registers stay in one working state instead of moving to and from the
+    /// CPU for each instruction. The caller holds the interrupt lines stable.
+    ///
+    /// Stops where the interrupt lines must be sampled again: at an interrupt,
+    /// or once the CPU halts. Also stops at a cycle the sink declines, which is
+    /// left to `request_cycle`; if that is inside an instruction, returns where
+    /// the instruction began.
+    pub fn run_instructions<S: CycleSink>(&mut self, sink: &mut S) -> Option<InstructionStart> {
+        if !self.at_instruction_boundary() || self.halted || self.nmi_pending {
+            return None;
+        }
+        let mut state = State::from_cpu(self);
+        while !state.halted && !(self.irq_asserted && state.iff1 && !state.inhibit_irq) {
+            let start = InstructionStart {
+                t_states: self.t_states,
+                pc: state.reg.pc,
+            };
+            let mut decode = Decode::Opcode(None);
+            let instruction = loop {
+                let Some(byte) = self.fetch_with(state.reg.pc, sink) else {
+                    state.store(self);
+                    if self.t_states == start.t_states {
+                        return None;
+                    }
+                    self.phase = Phase::Decode(decode);
+                    return Some(start);
+                };
+                state.inhibit_irq = false;
+                state.reg.pc = state.reg.pc.wrapping_add(1);
+                state.reg.r = (state.reg.r & 0x80) | (state.reg.r.wrapping_add(1) & 0x7f);
+                match (decode, byte) {
+                    (Decode::Cb, _) => break Instruction::Cb(byte),
+                    (Decode::Ed, _) => break Instruction::Ed(byte),
+                    (_, 0xdd | 0xfd) => {
+                        state.q = 0;
+                        let index = if byte == 0xdd { Index::Ix } else { Index::Iy };
+                        decode = Decode::Opcode(Some(index));
+                    }
+                    (_, 0xed) => decode = Decode::Ed,
+                    (Decode::Opcode(Some(index)), 0xcb) => break Instruction::IndexedCb(index),
+                    (_, 0xcb) => decode = Decode::Cb,
+                    (Decode::Opcode(index), _) => break Instruction::Base(byte, index),
+                    _ => unreachable!("only opcodes and prefixes are decoded here"),
+                }
+            };
+            let decoded = state;
+            let result = instruction.run(&mut state, &mut self.responses, sink, &mut self.t_states);
+            if let Err(access) = result {
+                decoded.store(self);
+                self.phase = Phase::Execute(instruction, decoded);
+                self.next_access = Some(access);
+                return Some(start);
+            }
+            self.responses.clear();
+            state.end_instruction();
+            // A block instruction that repeats itself changes its counter. An
+            // interrupt that IFF1 or a RETN could let in ends the repetition.
+            if state.reg.pc <= start.pc
+                && !matches!(instruction, Instruction::Ed(_))
+                && !(self.irq_asserted && (state.iff1 || state.iff2))
+            {
+                let point = LoopPoint {
+                    state: state.without_refresh(),
+                    refresh: state.reg.r,
+                    t_states: self.t_states,
+                };
+                if let Some(skip) = sink.at_loop(point) {
+                    skip.apply(&mut state.reg, &mut self.t_states);
+                }
+            }
+        }
+        state.store(self);
+        None
+    }
+
+    fn fetch_with<S: CycleSink>(&mut self, pc: u16, sink: &mut S) -> Option<u8> {
+        let request = BusRequest {
+            cycle: BusCycle::OpcodeFetch(pc),
+            started_at: self.t_states,
+            completes_at: self.t_states.checked_add(4)?,
+        };
+        let (response, end) = sink.perform(request)?;
+        self.t_states = end;
+        match response {
+            BusResponse::Read(byte) => Some(byte),
+            BusResponse::Written => unreachable!("a fetch reads a byte"),
+        }
+    }
 }
 
 struct Execute<'a, S> {
-    state: State,
+    state: &'a mut State,
     /// Responses recorded so far. Cycles the sink performs are appended, so
     /// the resumable path can replay them if the sink declines a later one.
     responses: &'a mut Vec<BusResponse>,
     replayed: usize,
     sink: &'a mut S,
-    t_states: u64,
+    t_states: &'a mut u64,
 }
 
 impl Instruction {
     /// Replays the recorded responses, then lets `sink` perform the cycles
-    /// after them until it declines one or the instruction ends.
+    /// after them until it declines one or the instruction ends. Declining
+    /// leaves `state` partly updated.
     #[inline(always)]
     pub fn run<S: CycleSink>(
         self,
-        state: State,
+        state: &mut State,
         responses: &mut Vec<BusResponse>,
         sink: &mut S,
-        t_states: u64,
-    ) -> Outcome {
+        t_states: &mut u64,
+    ) -> Pending {
         // Only local state is replayed; the machine commits each bus access once.
-        let mut cpu = Execute {
+        Execute {
             state,
             responses,
             replayed: 0,
             sink,
             t_states,
-        };
-        let result = cpu.instruction(self).map(|()| cpu.state);
-        Outcome {
-            result,
-            t_states: cpu.t_states,
         }
+        .instruction(self)
     }
 }
 
@@ -408,7 +508,7 @@ impl<S: CycleSink> Execute<'_, S> {
         let access = Access::new(cycle, duration);
         let request = BusRequest {
             cycle,
-            started_at: self.t_states,
+            started_at: *self.t_states,
             completes_at: self
                 .t_states
                 .checked_add(u64::from(duration))
@@ -417,7 +517,7 @@ impl<S: CycleSink> Execute<'_, S> {
         let (response, completes_at) = self.sink.perform(request).ok_or(access)?;
         self.responses.push(response);
         self.replayed += 1;
-        self.t_states = completes_at;
+        *self.t_states = completes_at;
         Ok(response)
     }
 

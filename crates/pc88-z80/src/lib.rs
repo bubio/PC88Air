@@ -5,6 +5,7 @@ pub mod disassemble;
 mod instructions;
 
 use bus::{BusCycle, BusError, BusRequest, BusResponse, CycleSink, NoSink};
+pub use instructions::InstructionStart;
 use instructions::{Access, Instruction, State};
 
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -410,10 +411,9 @@ impl Z80 {
     }
 
     fn evaluate<S: CycleSink>(&mut self, instruction: Instruction, state: State, sink: &mut S) {
-        let outcome = instruction.run(state, &mut self.responses, sink, self.t_states);
-        self.t_states = outcome.t_states;
-        match outcome.result {
-            Ok(state) => self.finish(state),
+        let mut result = state;
+        match instruction.run(&mut result, &mut self.responses, sink, &mut self.t_states) {
+            Ok(()) => self.finish(result),
             Err(access) => {
                 // Only a suspended instruction needs the initial register snapshot.
                 self.phase = Phase::Execute(instruction, state);
@@ -778,6 +778,77 @@ mod tests {
     #[test]
     fn cycles_performed_in_place_keep_every_bus_trace_and_result() {
         assert_eq!(opcode_digest(true), 0x7017_3165_9acb_4924);
+    }
+
+    /// Runs until the next cycle starts at or after `end` and leaves that
+    /// cycle pending. `blocks` runs instructions through the sink.
+    fn run_random_code(cpu: &mut Z80, harness: &mut Harness<'_>, end: u64, blocks: bool) {
+        /// Declines every cycle from `end` on, besides those `InPlace` does.
+        struct Until<'h, 'a>(InPlace<'h, 'a>, u64);
+        impl CycleSink for Until<'_, '_> {
+            fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+                (request.started_at() < self.1)
+                    .then(|| self.0.perform(request))
+                    .flatten()
+            }
+        }
+        loop {
+            if blocks && cpu.pending.is_none() {
+                let start = cpu.run_instructions(&mut Until(InPlace(harness), end));
+                assert!(start.is_none() || !cpu.at_instruction_boundary());
+            }
+            let mut request = cpu.request_cycle().unwrap();
+            if request.started_at() >= end {
+                return;
+            }
+            if let Some(waits) = harness.waits(request.cycle()) {
+                request = cpu.defer_cycle(request, waits).unwrap();
+            }
+            let response = harness.respond(request);
+            cpu.complete_cycle(request, response).unwrap();
+        }
+    }
+
+    /// Random code reaches prefixes, EI, HALT and interrupts in any order.
+    #[test]
+    fn instruction_blocks_match_the_cycle_path_over_random_code() {
+        for seed in 1..=400_u64 {
+            let run = |blocks: bool| {
+                let mut digest = Digest(0xcbf2_9ce4_8422_2325);
+                let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                let mut cpu = Z80 {
+                    registers: Registers {
+                        pc: rng.word(),
+                        sp: rng.word(),
+                        hl: rng.word(),
+                        ..Registers::default()
+                    },
+                    iff1: seed & 1 != 0,
+                    interrupt_mode: InterruptMode::Mode1,
+                    ..Z80::default()
+                };
+                let mut harness = Harness {
+                    memory: Memory {
+                        seed: rng.next(),
+                        written: Vec::new(),
+                    },
+                    vector: rng.byte(),
+                    rng,
+                    digest: &mut digest,
+                };
+                let mut states = Vec::new();
+                for step in 1..=12 {
+                    cpu.set_irq_line(seed >> 1 & step & 3 == 1);
+                    cpu.set_nmi_line(seed + step == 100);
+                    run_random_code(&mut cpu, &mut harness, step * 97, blocks);
+                    states.push(format!("{cpu:?}"));
+                }
+                states.push(format!("{:x}", digest.0));
+                states
+            };
+            let (blocks, cycles) = (run(true), run(false));
+            assert_eq!(blocks, cycles, "seed {seed}");
+        }
     }
 
     #[test]

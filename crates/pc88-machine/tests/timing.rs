@@ -1,5 +1,6 @@
 use pc88_machine::{
-    BasicMode, Cpu, CpuClock, EmptyMedia, GuestTick, Machine, MachineProfile, RomSet,
+    BasicMode, Cpu, CpuClock, EmptyMedia, GuestTick, Machine, MachineProfile, Media, MediaError,
+    RomSet, Sector, SectorId, Track,
 };
 
 fn new(main: &[u8], sub: &[u8], clock: CpuClock) -> Machine {
@@ -88,12 +89,15 @@ fn simultaneous_pio_write_is_visible_to_sub_in_at_the_same_tick() {
 
 #[test]
 fn prefixed_instructions_and_status_polls_match_interleaved_execution() {
-    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+    for (clock, status) in [CpuClock::Mhz4, CpuClock::Mhz8]
+        .into_iter()
+        .flat_map(|clock| [0x40, 0x44, 0x51].map(|status| (clock, status)))
+    {
         let start = || {
-            // Main alternates PIO writes with CRTC and keyboard reads. Sub
+            // Main alternates PIO writes with status and keyboard reads. Sub
             // polls the FDC during a seek and samples the peer's PIO latch.
             let mut machine = new(
-                &[0xdb, 0x51, 0xcb, 0x07, 0xd3, 0xfd, 0xdb, 0x00, 0x18, 0xf6],
+                &[0xdb, status, 0xcb, 0x07, 0xd3, 0xfd, 0xdb, 0x00, 0x18, 0xf6],
                 &[0xdb, 0xfa, 0x47, 0xcb, 0x40, 0xdb, 0xfc, 0x18, 0xf7],
                 clock,
             );
@@ -482,4 +486,445 @@ fn a_retrace_irq_is_sampled_after_the_halt_fetch_commits() {
     machine.step_cpu(Cpu::Main, |_| {}).unwrap();
     assert_eq!(machine.main_cpu().registers.pc, 0x38);
     assert_eq!(machine.pending_main_irq(), None);
+}
+
+/// Runs `program` freely and one instruction at a time, which synchronizes
+/// the devices at every port, and expects the same machine.
+fn assert_matches_single_steps(
+    program: &[u8],
+    sub: &[u8],
+    clock: CpuClock,
+    basic: BasicMode,
+    ports: &[(u16, u8)],
+    checkpoints: &[u64],
+) -> Machine {
+    let start = || {
+        let mut machine = with_basic(program, sub, clock, basic);
+        for &(port, value) in ports {
+            machine.write_main_port(port, value);
+        }
+        machine
+    };
+    let (mut fast, mut stepped) = (start(), start());
+    let (mut actual, mut expected) = (Vec::new(), Vec::new());
+    for &checkpoint in checkpoints {
+        while stepped.tick().value() < checkpoint {
+            stepped.step_cpu(Cpu::Main, |s| expected.push(s)).unwrap();
+        }
+        fast.run_until(stepped.tick(), |s| actual.push(s)).unwrap();
+        assert_eq!(fast.main_cpu().registers, stepped.main_cpu().registers);
+        assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
+        if let (Some(fast), Some(stepped)) = (fast.sub_cpu(), stepped.sub_cpu()) {
+            assert_eq!(fast.registers, stepped.registers);
+        }
+        for address in 0x9000..=0x90ff {
+            assert_eq!(
+                fast.peek_main_memory(address),
+                stepped.peek_main_memory(address),
+                "{clock:?} {basic:?} {address:04X} by {checkpoint}"
+            );
+        }
+        assert_eq!(fast.text_dma_bytes(), stepped.text_dma_bytes());
+        assert!(fast.latest_frame() == stepped.latest_frame());
+        assert!(actual == expected);
+    }
+    fast
+}
+
+#[test]
+fn port_40_loops_see_retrace_and_the_calendar_output_change_on_the_same_read() {
+    // Log each new value of port 40h with R, which tells the reads apart.
+    // Setting the clock first moves its edges off the 600 Hz ones, which
+    // would otherwise synchronize the devices at the same tick.
+    let program = [
+        0x3e, 0x02, 0xd3, 0x10, 0xd3, 0x40, // time set: strobe command 2
+        0xaf, 0xd3, 0x40, 0xd3, 0x10, 0x3e, 0x02, 0xd3, 0x40, // strobe command 0
+        0x21, 0x00, 0x90, // LD HL,9000h
+        0xdb, 0x40, 0xb8, 0x28, 0xfb, // loop: IN A,(40h) / CP B / JR Z,loop
+        0x47, 0x77, 0x23, // LD B,A / LD (HL),A / INC HL
+        0xed, 0x5f, 0x77, 0x23, 0x18, 0xf2, // LD A,R / LD (HL),A / INC HL / JR loop
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for basic in [BasicMode::V2, BasicMode::V1Soft] {
+            // The calendar's 1 Hz output rises after half a second.
+            let half = pc88_machine::GUEST_HZ / 2;
+            let checkpoints = [144_134, half - 1, half + 200_000];
+            let machine =
+                assert_matches_single_steps(&program, &[], clock, basic, &[], &checkpoints);
+            let seen: Vec<u8> = (0x9000..0x90ff)
+                .step_by(2)
+                .map(|at| machine.peek_main_memory(at))
+                .collect();
+            for bit in [0x20, 0x10] {
+                assert!(seen.iter().any(|value| value & bit != 0), "{bit:02X}");
+            }
+        }
+    }
+}
+
+#[test]
+fn timer_loops_writing_text_during_its_dma_match_single_steps() {
+    let program = [
+        0x21, 0x00, 0xf0, 0x11, 0x00, 0x90, // LD HL,F000h / LD DE,9000h
+        0x3e, 0x24, 0xd3, 0x44, 0x3e, 0xf0, 0xd3, 0x45, // timer A period
+        0x3e, 0x27, 0xd3, 0x44, 0x3e, 0x15, 0xd3, 0x45, // start it
+        0xdb, 0x44, 0x77, 0x2c, // loop: IN A,(44h) / LD (HL),A / INC L
+        0xcb, 0x47, 0x28, 0xf8, // BIT 0,A / JR Z,loop
+        0x3e, 0x27, 0xd3, 0x44, 0x3e, 0x15, 0xd3, 0x45, // clear its flag
+        0xdb, 0x40, 0x12, 0x1c, 0x18, 0xea, // IN A,(40h) / LD (DE),A / INC E / JR loop
+    ];
+    let text_dma = [
+        (0x64, 0),
+        (0x64, 0xf0),
+        (0x65, 0xff),
+        (0x65, 0x87),
+        (0x68, 4),
+        // Start the display, so that V1S holds the bus from the first row on.
+        (0x51, 0x20),
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for basic in [BasicMode::V2, BasicMode::V1Soft] {
+            let machine = assert_matches_single_steps(
+                &program,
+                &[],
+                clock,
+                basic,
+                &text_dma,
+                &[9_999, 128_900, 131_071, 140_000, 300_000],
+            );
+            // The timer flag was seen, and so were both kinds of status.
+            assert!(machine.main_cpu().registers.de > 0x9000);
+            assert!(machine.text_dma_bytes().contains(&0));
+        }
+    }
+}
+
+/// Records when idle drives are notified, which time-stamps the CPU steps.
+#[derive(Default)]
+struct IdleLog {
+    /// Asks for notifications throughout, so every CPU step is recorded.
+    always: bool,
+    calls: Vec<(u8, u64)>,
+}
+
+impl Media for IdleLog {
+    fn ready(&self, _: u8) -> bool {
+        false
+    }
+    fn write_protected(&self, _: u8) -> bool {
+        false
+    }
+    fn sector_count(&self, _: Track) -> usize {
+        0
+    }
+    fn sector(&self, _: Track, _: usize) -> Option<Sector<'_>> {
+        None
+    }
+    fn write_sector(&mut self, _: Track, _: usize, _: &[u8], _: bool) -> Result<(), MediaError> {
+        Err(MediaError::MissingSector)
+    }
+    fn format_track(&mut self, _: Track, _: &[SectorId], _: u8) -> Result<(), MediaError> {
+        Err(MediaError::MissingSector)
+    }
+    fn needs_idle_notification(&self) -> bool {
+        self.always
+    }
+    fn drive_idle(&mut self, unit: u8, now: u64) {
+        self.calls.push((unit, now));
+    }
+}
+
+#[test]
+fn steps_are_recorded_in_time_for_a_disk_command() {
+    let programs: [&[u8]; 4] = [
+        &[0x23, 0x7c, 0xb5, 0x18, 0xfb],          // a loop without ports
+        &[0xdb, 3, 0xcb, 0x57, 0x20, 0xfa, 0x76], // a keyboard poll, which is skipped
+        &[
+            0x31, 0x00, 0x91, 0xcd, 0x10, 0x00, 0x18, 0xfb, 0, 0, 0, 0, 0, 0, 0, 0, //
+            0xdb, 0x40, 0xe6, 0x40, 0xdb, 0x03, 0xc9, // two ports in a subroutine
+        ],
+        // Writes that change nothing, which text DMA does not hold up.
+        &[0xaf, 0x32, 0x00, 0x90, 0x32, 0x00, 0x90, 0x18, 0xf8],
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for program in programs {
+            // One unit moves the command by a NOP, over several scanlines.
+            for delay in 0..120_u8 {
+                // Drive 0's notifications stop when its command starts. Drive 1's
+                // then carry the time of the last step of either CPU.
+                let stamps = |always: bool, dma: bool| {
+                    let roms = RomSet {
+                        n88: program.to_vec(),
+                        disk_rom: [
+                            &[0; 3][..usize::from(delay % 4)],
+                            // The first byte makes the drive busy, so wait before it.
+                            &[0x06, 1 + delay / 4, 0x10, 0xfe, 0x3e, 0x0f, 0xd3, 0xfb],
+                            &[0xdb, 0xfa, 0xdb, 0xfa, 0xdb, 0xfa], // sample steps at once
+                            &[0xaf, 0xd3, 0xfb, 0x3c, 0xd3, 0xfb], // start the seek
+                            &[0x06, 0x03, 0x10, 0xfe, 0xdb, 0xfa, 0x18, 0xf8], // poll on
+                        ]
+                        .concat(),
+                        ..RomSet::default()
+                    };
+                    let profile = MachineProfile {
+                        main_cpu_clock: clock,
+                        ..MachineProfile::default()
+                    };
+                    let media = IdleLog {
+                        always,
+                        ..IdleLog::default()
+                    };
+                    let mut machine = Machine::new(profile, BasicMode::V2, true, roms, media);
+                    let mut start = 0;
+                    if dma {
+                        // Start just before the retrace. The transfer ends while the
+                        // command may start.
+                        for (port, value) in
+                            [(0x64, 0), (0x64, 0xf0), (0x65, 29), (0x65, 0x80), (0x68, 4)]
+                        {
+                            machine.write_main_port(port, value);
+                        }
+                        start = 128_600;
+                        machine
+                            .advance_devices(GuestTick::new(start), |_| {})
+                            .unwrap();
+                    }
+                    machine
+                        .run_until(GuestTick::new(start + 4_000), |_| {})
+                        .unwrap();
+                    assert!(machine.drive_busy(0));
+                    let calls = &machine.media().calls;
+                    let started = calls.iter().rposition(|&(unit, _)| unit == 0).unwrap();
+                    // Skip drive 1's half of the last notification for both.
+                    calls[started + 2..].to_vec()
+                };
+                for dma in [false, true] {
+                    let recorded = stamps(true, dma);
+                    assert!(recorded.len() > 20);
+                    assert_eq!(
+                        stamps(false, dma),
+                        recorded,
+                        "{clock:?} {program:02X?} {delay} {dma}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lays code out at fixed addresses, as the interrupt handler needs.
+fn assemble(parts: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut code = Vec::new();
+    for &(at, bytes) in parts {
+        assert!(code.len() <= at);
+        code.resize(at, 0);
+        code.extend_from_slice(bytes);
+    }
+    code
+}
+
+/// Waiting loops are skipped when they repeat exactly. Each of these either
+/// ends at an event or only looks like such a loop.
+#[test]
+fn waiting_loops_match_single_steps() {
+    // INC (90F0h), accept the next interrupt and return.
+    const HANDLER: &[u8] = &[
+        0xf5, 0xe5, 0x21, 0xf0, 0x90, 0x34, 0x3e, 0x07, 0xd3, 0xe4, 0xe1, 0xf1, 0xfb, 0xc9,
+    ];
+    // Append R to the log at DE, then clear A.
+    const LOG: &[u8] = &[0xed, 0x5f, 0x12, 0x1c, 0xcb, 0xbb, 0xaf, 0xc9];
+    // Each program, and a byte it changes if it ran as intended.
+    let programs = [
+        // LUMINAS: wait for the handler to change a byte.
+        (
+            "memory",
+            Some(0x9000),
+            assemble(&[
+                (
+                    0x00,
+                    &[0x31, 0xe0, 0x90, 0x11, 0x00, 0x90, 0x21, 0xf0, 0x90],
+                ),
+                (0x09, &[0xed, 0x56, 0xfb, 0x7e, 0xbe, 0x28, 0xfd]),
+                (0x10, &[0xcd, 0x60, 0x00, 0x18, 0xf7]),
+                (0x38, HANDLER),
+                (0x60, LOG),
+            ]),
+        ),
+        // 88 WARS: poll the timer and the retrace in a subroutine.
+        (
+            "two ports",
+            Some(0x9000),
+            assemble(&[
+                (0x00, &[0x31, 0xe0, 0x90, 0x11, 0x00, 0x90]),
+                (
+                    0x06,
+                    &[0xcd, 0x20, 0x00, 0x28, 0xfb, 0xcd, 0x60, 0x00, 0x18, 0xf6],
+                ),
+                (0x20, &[0xdb, 0x44, 0x6f, 0xe6, 0x01, 0xc0]),
+                (0x26, &[0xdb, 0x40, 0xcb, 0x6f, 0xc9]),
+                (0x60, LOG),
+            ]),
+        ),
+        // Two subroutines overwrite each other's return address.
+        (
+            "changing stack",
+            None,
+            assemble(&[
+                (
+                    0x00,
+                    &[0x31, 0xe0, 0x90, 0xcd, 0x20, 0x00, 0xcd, 0x22, 0x00],
+                ),
+                (0x09, &[0x18, 0xf8]),
+                (0x20, &[0xdb, 0x40, 0xc9]),
+            ]),
+        ),
+        // Only the refresh counter differs between the passes, and ends them.
+        (
+            "refresh",
+            Some(0x9000),
+            assemble(&[
+                (0x00, &[0x31, 0xe0, 0x90, 0x11, 0x00, 0x90]),
+                (
+                    0x06,
+                    &[0xed, 0x5f, 0xfe, 0x34, 0x28, 0x03, 0xaf, 0x18, 0xf7],
+                ),
+                (0x0f, &[0xcd, 0x60, 0x00, 0x18, 0xf2]),
+                (0x60, LOG),
+            ]),
+        ),
+        // Interrupts are accepted only in the middle of the loop.
+        (
+            "EI in the loop",
+            Some(0x90f0),
+            assemble(&[
+                (0x00, &[0x31, 0xe0, 0x90, 0xed, 0x56]),
+                (0x05, &[0xaf, 0xfb, 0xaf, 0xf3]),
+                (0x09, &[0xaf, 0xaf, 0xaf, 0xaf, 0xaf, 0xaf, 0x18, 0xf4]),
+                (0x38, HANDLER),
+            ]),
+        ),
+        // Only memory counts the passes.
+        (
+            "memory counter",
+            None,
+            assemble(&[(0x00, &[0x21, 0x00, 0x90, 0x34, 0x7e, 0xaf, 0x18, 0xfb])]),
+        ),
+        // The graphics WAIT differs between the display and the retrace.
+        (
+            "graphics read",
+            None,
+            assemble(&[(0x00, &[0xd3, 0x5c, 0x3a, 0x00, 0xc0, 0xaf, 0x18, 0xfa])]),
+        ),
+        // The text that its own DMA fetches, rewritten and then changed.
+        (
+            "text write",
+            None,
+            assemble(&[
+                (0x00, &[0x21, 0x00, 0xf0, 0x11, 0x00, 0x90]),
+                (
+                    0x06,
+                    &[
+                        0x77, 0xdb, 0x40, 0xe6, 0x20, 0x28, 0xf9, 0x2c, 0x3c, 0x77, 0x18, 0xf4,
+                    ],
+                ),
+            ]),
+        ),
+        // The peer changes the PIO between deadlines.
+        (
+            "PIO",
+            None,
+            assemble(&[
+                (
+                    0x00,
+                    &[0x31, 0xe0, 0x90, 0x11, 0x00, 0x90, 0x3e, 0x9b, 0xd3, 0xff],
+                ),
+                (
+                    0x0a,
+                    &[
+                        0xcd, 0x20, 0x00, 0xb8, 0x28, 0xfa, 0x47, 0xcd, 0x60, 0x00, 0x18, 0xf4,
+                    ],
+                ),
+                (0x20, &[0xdb, 0xfe, 0xc9]),
+                (0x60, LOG),
+            ]),
+        ),
+    ];
+    let ports = [
+        (0x64, 0),
+        (0x64, 0xf0),
+        (0x65, 0xff),
+        (0x65, 0x87),
+        (0x68, 4),
+        (0x51, 0x20),
+        (0x31, 0x08), // graphics on, so its WAIT follows the retrace
+        (0xe4, 7),
+        (0xe6, 3), // VRTC and the 600 Hz clock
+        (0x44, 0x24),
+        (0x45, 0xf0),
+        (0x44, 0x27),
+        (0x45, 0x15),
+    ];
+    // Without a sub CPU, with one that polls the PIO as DISK.ROM does, and with
+    // one that signals through it at uneven intervals.
+    let subs: [&[u8]; 3] = [
+        &[],
+        &[0xdb, 0xfe, 0x0f, 0x18, 0xfb],
+        &[
+            0x3e, 0x92, 0xd3, 0xff, 0x0c, 0x41, 0x10, 0xfe, 0x79, 0x07, 0x07, 0x07, 0x07, 0xd3,
+            0xfe, 0x18, 0xf3,
+        ],
+    ];
+    for (name, changes, program) in &programs {
+        for sub in subs {
+            for (clock, basic) in [
+                (CpuClock::Mhz4, BasicMode::V2),
+                (CpuClock::Mhz8, BasicMode::V2),
+                (CpuClock::Mhz8, BasicMode::V1Soft),
+            ] {
+                println!("{name} {clock:?} {basic:?}, sub {sub:02X?}");
+                let machine = assert_matches_single_steps(
+                    program,
+                    sub,
+                    clock,
+                    basic,
+                    &ports,
+                    &[9_999, 128_900, 131_071, 150_000, 180_000],
+                );
+                if let Some(address) = *changes {
+                    let initial = with_basic(program, sub, clock, basic);
+                    assert_ne!(
+                        machine.peek_main_memory(address),
+                        initial.peek_main_memory(address)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_waiting_loop_is_timed_again_when_the_display_changes_its_waits() {
+    // In V1S, selecting a graphics plane slows every fetch during the display.
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for offset in 0..64 {
+            let start = || {
+                let program = [0xdb, 0x03, 0xaf, 0x18, 0xfb]; // IN A,(3) / XOR A / JR
+                let mut machine = with_basic(&program, &[], clock, BasicMode::V1Soft);
+                machine.write_main_port(0x31, 8);
+                machine.write_main_port(0x5c, 0);
+                machine
+                    .advance_devices(GuestTick::new(142_000 + offset), |_| {})
+                    .unwrap();
+                machine
+            };
+            let (mut fast, mut stepped) = (start(), start());
+            // The retrace ends at 144,134.
+            while stepped.tick().value() < 146_000 {
+                stepped.step_cpu(Cpu::Main, |_| {}).unwrap();
+            }
+            fast.run_until(stepped.tick(), |_| {}).unwrap();
+            assert_eq!(fast.main_cpu().registers, stepped.main_cpu().registers);
+            assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
+        }
+    }
 }
