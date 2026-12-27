@@ -25,12 +25,13 @@ pub(crate) enum Tool {
     WatchList,
     WatchRemove,
     RunSequence,
+    MeasureSpeed,
     SaveState,
     LoadState,
 }
 
 impl Tool {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::Status,
         Self::Reset,
         Self::RunFrames,
@@ -53,6 +54,7 @@ impl Tool {
         Self::WatchList,
         Self::WatchRemove,
         Self::RunSequence,
+        Self::MeasureSpeed,
         Self::SaveState,
         Self::LoadState,
     ];
@@ -85,6 +87,7 @@ impl Tool {
             Self::WatchList => "watch_list",
             Self::WatchRemove => "watch_remove",
             Self::RunSequence => "run_sequence",
+            Self::MeasureSpeed => "measure_speed",
             Self::SaveState => "save_state",
             Self::LoadState => "load_state",
         }
@@ -254,6 +257,11 @@ impl Tool {
                     "audio_path":{"type":"string","description":"Absolute path of a .wav file for the whole sequence."},
                 }),
                 &["steps"],
+            ),
+            Self::MeasureSpeed => (
+                "PC88Air: run frames one at a time and report how long this host took: frame_ms against the guest's frame length, speed_percent (100 is just real time) and late_frames. It times the emulation alone, without a window or sound device. Equal screen_hash, audio_hash and t_states show that two hosts or builds did the same work. Refused while watches are set.",
+                json!({"frames":{"type":"integer","minimum":1,"maximum":3600,"default":600}}),
+                &[],
             ),
             Self::SaveState => (
                 "Save the whole machine, disks included, to a .p88s file, or (PC88Air) keep it in this session under name. Reports the frame, mode and disks.",
