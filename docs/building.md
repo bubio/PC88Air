@@ -20,11 +20,7 @@ git clone https://github.com/bubio/PC88Air.git
 cd PC88Air
 ```
 
-開発文書（`docs/dev/`）はサブモジュールです。ビルドには不要です。読む場合は次のようにします。
-
-```sh
-git submodule update --init
-```
+開発文書（`docs/dev/`）は非公開のサブモジュールです。ビルドには不要です。
 
 ## 手順の全体
 
