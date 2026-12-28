@@ -1,6 +1,6 @@
 use pc88_machine::{
     BasicMode, Cpu, CpuClock, EmptyMedia, GuestTick, Machine, MachineProfile, Media, MediaError,
-    RomSet, Sector, SectorId, Track,
+    MemoryRegion, RomSet, Sector, SectorId, Track, WatchSpace, WriteWatch,
 };
 
 fn new(main: &[u8], sub: &[u8], clock: CpuClock) -> Machine {
@@ -172,7 +172,7 @@ fn low_memory_waits_match_single_ticks_across_the_graphics_boundary() {
 }
 
 #[test]
-fn a_seek_started_by_the_sub_cpu_recovers_the_previous_bus_step() {
+fn a_seek_started_by_the_sub_cpu_is_active_until_it_ends() {
     for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
         let start = || {
             // Main runs a read-only loop while sub starts a seek and polls
@@ -208,13 +208,16 @@ fn a_seek_started_by_the_sub_cpu_recovers_the_previous_bus_step() {
         assert!(reference.drive_activity(0));
         let mut fast = start();
         fast.run_until(reference.tick(), |_| {}).unwrap();
-        // Baseline 0f62f15: stepping flushes the devices at additional
-        // instruction boundaries. Preserve the last activity tick of each API.
-        let (continuous, stepped) = match clock {
-            CpuClock::Mhz4 => (32084, 32084),
-            CpuClock::Mhz8 => (32085, 32090),
-        };
-        for (machine, last) in [(&mut fast, continuous), (&mut reference, stepped)] {
+        // The tick at which the seek ends, however the devices got there.
+        let mut single = start();
+        let mut last = 0;
+        let mut was_busy = false;
+        while !was_busy || single.drive_busy(0) {
+            was_busy = single.drive_busy(0);
+            last += 1;
+            single.run_until(GuestTick::new(last), |_| {}).unwrap();
+        }
+        for machine in [&mut fast, &mut reference] {
             let off = last + pc88_machine::GUEST_HZ / 8;
             machine
                 .advance_devices(GuestTick::new(off - 1), |_| {})
@@ -687,11 +690,9 @@ fn timer_loops_writing_text_during_its_dma_match_single_steps() {
     }
 }
 
-/// Records when idle drives are notified, which time-stamps the CPU steps.
+/// Keeps a disk change pending, and records each step that could apply it.
 #[derive(Default)]
 struct IdleLog {
-    /// Asks for notifications throughout, so every CPU step is recorded.
-    always: bool,
     calls: Vec<(u8, u64)>,
 }
 
@@ -715,7 +716,7 @@ impl Media for IdleLog {
         Err(MediaError::MissingSector)
     }
     fn needs_idle_notification(&self) -> bool {
-        self.always
+        true
     }
     fn drive_idle(&mut self, unit: u8, now: u64) {
         self.calls.push((unit, now));
@@ -723,7 +724,7 @@ impl Media for IdleLog {
 }
 
 #[test]
-fn steps_are_recorded_in_time_for_a_disk_command() {
+fn a_pending_disk_change_sees_the_same_steps_as_without_run_ahead() {
     let programs: [&[u8]; 4] = [
         &[0x23, 0x7c, 0xb5, 0x18, 0xfb],          // a loop without ports
         &[0xdb, 3, 0xcb, 0x57, 0x20, 0xfa, 0x76], // a keyboard poll, which is skipped
@@ -736,18 +737,16 @@ fn steps_are_recorded_in_time_for_a_disk_command() {
     ];
     for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
         for program in programs {
-            // One unit moves the command by a NOP, over several scanlines.
-            for delay in 0..120_u8 {
-                // Drive 0's notifications stop when its command starts. Drive 1's
-                // then carry the time of the last step of either CPU.
-                let stamps = |always: bool, dma: bool| {
+            // One unit moves the command by a NOP.
+            for delay in 0..12_u8 {
+                // Drive 0's notifications stop while its command runs.
+                let stamps = |run_ahead: bool| {
                     let roms = RomSet {
                         n88: program.to_vec(),
                         disk_rom: [
                             &[0; 3][..usize::from(delay % 4)],
                             // The first byte makes the drive busy, so wait before it.
                             &[0x06, 1 + delay / 4, 0x10, 0xfe, 0x3e, 0x0f, 0xd3, 0xfb],
-                            &[0xdb, 0xfa, 0xdb, 0xfa, 0xdb, 0xfa], // sample steps at once
                             &[0xaf, 0xd3, 0xfb, 0x3c, 0xd3, 0xfb], // start the seek
                             &[0x06, 0x03, 0x10, 0xfe, 0xdb, 0xfa, 0x18, 0xf8], // poll on
                         ]
@@ -758,43 +757,30 @@ fn steps_are_recorded_in_time_for_a_disk_command() {
                         main_cpu_clock: clock,
                         ..MachineProfile::default()
                     };
-                    let media = IdleLog {
-                        always,
-                        ..IdleLog::default()
-                    };
-                    let mut machine = Machine::new(profile, BasicMode::V2, true, roms, media);
-                    let mut start = 0;
-                    if dma {
-                        // Start just before the retrace. The transfer ends while the
-                        // command may start.
-                        for (port, value) in
-                            [(0x64, 0), (0x64, 0xf0), (0x65, 29), (0x65, 0x80), (0x68, 4)]
-                        {
-                            machine.write_main_port(port, value);
-                        }
-                        start = 128_600;
-                        machine
-                            .advance_devices(GuestTick::new(start), |_| {})
-                            .unwrap();
+                    let mut machine =
+                        Machine::new(profile, BasicMode::V2, true, roms, IdleLog::default());
+                    // Text DMA runs in the retrace.
+                    for (port, value) in
+                        [(0x64, 0), (0x64, 0xf0), (0x65, 29), (0x65, 0x80), (0x68, 4)]
+                    {
+                        machine.write_main_port(port, value);
                     }
-                    machine
-                        .run_until(GuestTick::new(start + 4_000), |_| {})
-                        .unwrap();
-                    assert!(machine.drive_busy(0));
-                    let calls = &machine.media().calls;
-                    let started = calls.iter().rposition(|&(unit, _)| unit == 0).unwrap();
-                    // Skip drive 1's half of the last notification for both.
-                    calls[started + 2..].to_vec()
+                    // A watch keeps the CPUs from running ahead.
+                    let watches = [WriteWatch {
+                        space: WatchSpace::Region(MemoryRegion::GvramRed),
+                        start: 0,
+                        length: 1,
+                    }];
+                    let watches = if run_ahead { &[][..] } else { &watches };
+                    let hit = machine.run_frames_watched(1, watches, |_| {}).unwrap();
+                    assert!(hit.is_none());
+                    let mut calls = machine.media().calls.clone();
+                    calls.dedup();
+                    calls
                 };
-                for dma in [false, true] {
-                    let recorded = stamps(true, dma);
-                    assert!(recorded.len() > 20);
-                    assert_eq!(
-                        stamps(false, dma),
-                        recorded,
-                        "{clock:?} {program:02X?} {delay} {dma}"
-                    );
-                }
+                let expected = stamps(false);
+                assert!(expected.len() > 200);
+                assert!(stamps(true) == expected, "{clock:?} {program:02X?} {delay}");
             }
         }
     }

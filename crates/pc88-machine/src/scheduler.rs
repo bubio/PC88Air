@@ -1,6 +1,5 @@
 //! Shared guest-time scheduler for the main and disk CPUs.
 
-use std::collections::VecDeque;
 use std::fmt;
 
 use pc88_fdc::Media;
@@ -247,7 +246,7 @@ impl Slot {
             {
                 return Ok(());
             }
-            ahead.visit(request.cycle(), request.completes_at());
+            ahead.visit(request.completes_at());
             if self.defer(cpu, ahead.bus, side, window.ratio, || {
                 window.tick(request.completes_at())
             })? {
@@ -351,7 +350,7 @@ const PIO_QUIET_TICKS: u64 = 40_000;
 /// How `Slot::run_ahead` treats port reads.
 #[derive(Clone, Copy)]
 struct Ahead {
-    /// Port reads must notify the drives, so they are not run ahead.
+    /// Port reads can apply a pending disk change, so they are not run ahead.
     track_drives: bool,
     polls: Polls,
 }
@@ -449,16 +448,9 @@ struct InPlace<'a, M> {
 
 impl<M: Media> InPlace<'_, M> {
     #[inline]
-    fn visit(&mut self, cycle: BusCycle, t_state: u64) {
+    fn visit(&mut self, t_state: u64) {
         if self.visited.track_steps {
-            let tick = self.window.tick(t_state);
-            self.visited.times.push(tick);
-            if let Some(idle) = &mut self.idle {
-                if notifies_drives(self.bus, cycle) {
-                    idle.notices.push_back((tick, cycle));
-                }
-                idle.step(t_state, cycle);
-            }
+            self.visited.times.push(self.window.tick(t_state));
         }
     }
 
@@ -499,9 +491,9 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
                 return None;
             }
             if self.visited.track_steps {
-                self.visit(cycle, first);
+                self.visit(first);
                 if waits != 0 {
-                    self.visit(cycle, end);
+                    self.visit(end);
                 }
             }
             let response = BusResponse::Read(self.bus.peek_main(address));
@@ -536,16 +528,16 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
                         return None;
                     }
                     if waited != first && waited != end {
-                        self.visit(cycle, first);
-                        self.visit(cycle, waited);
+                        self.visit(first);
+                        self.visit(waited);
                     } else if end != first {
-                        self.visit(cycle, first);
+                        self.visit(first);
                     }
                 }
             }
             _ => return None,
         }
-        self.visit(cycle, end);
+        self.visit(end);
         let response = self.commit(request, 0);
         Some((response, end))
     }
@@ -567,17 +559,6 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
             idle.watch(point);
             return None;
         }
-        if self.visited.track_steps {
-            for pass in 1..=u64::from(count) {
-                for &(step, cycle) in &idle.steps {
-                    let tick = self.window.tick(step + pass * period);
-                    self.visited.times.push(tick);
-                    if notifies_drives(bus, cycle) {
-                        idle.notices.push_back((tick, cycle));
-                    }
-                }
-            }
-        }
         // The other history does not count the skipped passes.
         self.visited.poll = None;
         let skip = point.skip(&previous, count);
@@ -587,8 +568,8 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
 }
 
 impl<M: Media> InPlace<'_, M> {
-    /// Whether text DMA could see this write too early. While a drive is
-    /// active, each transfer is also a time stamp of its own.
+    /// Whether text DMA could see this write too early. While a disk change
+    /// is pending, each transfer is also a step of its own.
     fn races_text_dma(&self, cycle: BusCycle) -> bool {
         matches!(cycle, BusCycle::MemoryWrite { address, value }
             if self.mode.track_drives || !self.bus.already_holds(address, value))
@@ -609,12 +590,6 @@ struct IdleLoop {
     /// Distinct port reads since `watched`.
     inputs: [(u8, u8); Self::MAX_INPUTS],
     input_count: usize,
-    /// The CPU's steps since `watched`, while they are recorded, and the cycle
-    /// that each belongs to.
-    steps: Vec<(u64, BusCycle)>,
-    /// Recorded steps that ran ahead, but have to notify the drives in time
-    /// order if a disk command starts before them. Text DMA may end first.
-    notices: VecDeque<(GuestTick, BusCycle)>,
 }
 
 impl IdleLoop {
@@ -632,7 +607,6 @@ impl IdleLoop {
         self.watched = Some(point);
         self.seen = 0;
         self.input_count = 0;
-        self.steps.clear();
     }
 
     fn inputs(&self) -> &[(u8, u8)] {
@@ -649,21 +623,6 @@ impl IdleLoop {
             }
         }
         repeated
-    }
-
-    #[inline]
-    fn step(&mut self, t_state: u64, cycle: BusCycle) {
-        if self.watched.is_some() {
-            self.steps.push((t_state, cycle));
-        }
-    }
-
-    /// The next notice after `now`.
-    fn next_notice(&mut self, now: GuestTick) -> Option<(GuestTick, BusCycle)> {
-        while self.notices.front().is_some_and(|&(tick, _)| tick <= now) {
-            self.notices.pop_front();
-        }
-        self.notices.front().copied()
     }
 
     /// `unchanged` marks a write that left memory as it was.
@@ -695,16 +654,6 @@ impl IdleLoop {
             }
             _ => self.clear(),
         }
-    }
-}
-
-/// Whether the interleaved loop notifies the drives at this cycle of the main
-/// CPU while one is active: at a port, or before a write that text DMA races.
-fn notifies_drives<M: Media>(bus: &Bus<M>, cycle: BusCycle) -> bool {
-    match cycle {
-        BusCycle::IoRead(_) => true,
-        BusCycle::MemoryWrite { .. } => bus.text_dma_active(),
-        _ => false,
     }
 }
 
@@ -785,8 +734,7 @@ struct Poll {
 }
 
 /// Completion times one CPU passed while running ahead, in ascending order.
-/// They only time-stamp drive activity, so they are kept only while a drive
-/// is active or could become so.
+/// They only time a pending disk change, so they are kept only until then.
 #[derive(bincode::Encode, bincode::Decode, Debug, Default)]
 struct Visited {
     track_steps: bool,
@@ -819,6 +767,10 @@ impl Visited {
     fn track(&mut self, steps: bool) {
         if steps && !self.track_steps {
             self.poll = None;
+        }
+        if !steps {
+            self.times.clear();
+            self.head = 0;
         }
         self.track_steps = steps;
     }
@@ -1033,7 +985,7 @@ impl<M: Media> Machine<M> {
                 if speculation.as_ref().is_some_and(|s| s.until <= *now) {
                     speculation = None;
                 }
-                // Only the sub CPU's own port access can make a drive busy.
+                // A change can only be requested between runs.
                 debug_assert!(speculation.is_none() || !deadlines.track_drives);
                 let origin = scheduler.origin;
                 let window = |ratio| Window::new(origin, ratio, horizon, bus.dma_hold_until);
@@ -1042,7 +994,7 @@ impl<M: Media> Machine<M> {
                     track_drives: deadlines.track_drives,
                     polls,
                 };
-                // While a drive is active, each poll notifies it.
+                // While a disk change is pending, each poll can apply it.
                 let exact = |until| {
                     mode(if deadlines.track_drives {
                         Polls::None
@@ -1052,8 +1004,6 @@ impl<M: Media> Machine<M> {
                 };
                 let mut ahead = Ok(());
                 if let Some(sub) = &mut self.sub {
-                    // Only a sub CPU port can start a disk command.
-                    // Register operations cannot cross that port.
                     scheduler.sub_visited.track(deadlines.track_drives);
                     ahead = (|| {
                         let access = scheduler.main.pio_access_at(origin, main_ratio)?;
@@ -1097,21 +1047,15 @@ impl<M: Media> Machine<M> {
                 }
                 let ahead = ahead
                     .and_then(|()| {
-                        // If the sub CPU stopped before the horizon, it may start
-                        // a disk command there, stamped with a main CPU step.
-                        let track =
-                            deadlines.track_drives || scheduler.sub.due_at(origin, 2)? < horizon;
-                        if track && !scheduler.main_visited.track_steps {
-                            idle.clear();
-                        }
-                        scheduler.main_visited.track(track);
+                        scheduler.main_visited.track(deadlines.track_drives);
                         scheduler.main.run_ahead(
                             &mut self.main,
                             bus,
                             Cpu::Main,
                             main_window,
                             &mut scheduler.main_visited,
-                            Some(&mut idle),
+                            // A skipped loop would leave no steps.
+                            (!deadlines.track_drives).then_some(&mut idle),
                             mode(Polls::None),
                         )
                     })
@@ -1170,29 +1114,16 @@ impl<M: Media> Machine<M> {
             }
             let main = scheduler.main.due_at(scheduler.origin, main_ratio)?;
             let sub = scheduler.sub.due_at(scheduler.origin, 2)?;
-            let notice = idle.next_notice(*now).filter(|_| deadlines.track_drives);
-            let next = main
-                .min(sub)
-                .min(deadlines.boundary)
-                .min(limit)
-                .min(notice.map_or(limit, |(tick, _)| tick));
+            let next = main.min(sub).min(deadlines.boundary).min(limit);
             if next < *now {
                 return Err(RunError::Clock);
             }
-            // While idle there is no drive timestamp to recover. Retain the
-            // peer's future steps in case this port access starts a transfer.
             let earlier = if deadlines.track_drives {
                 scheduler
                     .main_visited
                     .take_through(next)
                     .max(scheduler.sub_visited.take_through(next))
             } else {
-                for visited in [&mut scheduler.main_visited, &mut scheduler.sub_visited] {
-                    if visited.times.last().is_some_and(|&t| t <= next) {
-                        visited.head = visited.times.len();
-                        visited.discard_consumed();
-                    }
-                }
                 None
             };
             if next != *now {
@@ -1202,10 +1133,8 @@ impl<M: Media> Machine<M> {
             let main_io = main == next && scheduler.main.touches_devices();
             let sub_io = sub == next && scheduler.sub.touches_devices();
             let dma_write = main == next && scheduler.main.dma_write(Cpu::Main, bus);
-            let noticed =
-                notice.is_some_and(|(tick, cycle)| tick == next && notifies_drives(bus, cycle));
             let catch_up = next >= deadlines.boundary
-                // Each DMA transfer is a drive time stamp of its own.
+                // Each DMA transfer is a step that can apply a disk change.
                 || (dma_write && deadlines.track_drives)
                 || next >= deadlines.input_change
                 || (main_io && !scheduler.main.polls_status(Cpu::Main, bus))
@@ -1231,17 +1160,11 @@ impl<M: Media> Machine<M> {
             } else if dma_write {
                 // The other devices neither see the write nor the transfers.
                 bus.flush_text_dma(next);
-            } else if deadlines.track_drives && (main_io || sub_io || noticed) {
+            } else if deadlines.track_drives && (main_io || sub_io) {
                 // A pending media change can take effect even on a status poll.
                 bus.handle_idle_drives(*step_start);
             }
 
-            if main == next
-                && scheduler.main_visited.track_steps
-                && let Some(request) = scheduler.main.pending
-            {
-                idle.step(request.completes_at(), request.cycle());
-            }
             // Peripherals advance first. Main PIO commits before sub PIO on a tie.
             let polled = if main_io
                 && !catch_up

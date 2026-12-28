@@ -285,9 +285,9 @@ impl Opna {
         }
     }
 
-    /// Whether the main status register stays the same until the next flag
-    /// change or register write. The busy flag also clears with time.
-    pub fn main_status_is_stable(&self) -> bool {
+    /// Whether both status registers stay the same until the next flag change
+    /// or register write. The busy flag also clears with time.
+    pub fn status_is_stable(&self) -> bool {
         self.busy_ticks == 0
     }
 
@@ -438,26 +438,24 @@ impl Opna {
     /// change may first be observed, or `None` while only a register access can
     /// change the status flags.
     pub fn ticks_until_flag_change(&self) -> Option<u64> {
-        if self.adpcm.may_change_flags() || self.adpcm.has_audio() {
-            // Keep the per-step split while ADPCM runs; only splits of FM, SSG
-            // and the timers are known to leave the result unchanged.
-            return Some(1);
-        }
-        let cycles = self
+        let timers = self
             .timer_periods()
             .into_iter()
             .zip(&self.timers)
             .filter(|(_, timer)| timer.running)
-            .map(|(period, timer)| period.saturating_sub(timer.elapsed).max(1))
-            .min()?;
-        // The fewest ticks whose converted cycle count reaches `cycles`.
+            .map(|(period, timer)| 2 * period.saturating_sub(timer.elapsed).max(1));
+        // ADPCM has already advanced through the half cycle in progress.
+        let half = u64::from(AdpcmClock::half_cycle(self.clock_ratio));
+        let adpcm = self.adpcm.half_cycles_until_status_change();
+        let half_cycles = timers.chain(adpcm.map(|until| until + half)).min()?;
+        // The fewest ticks whose converted time reaches `half_cycles`.
         let ratio = self.clock_ratio;
-        let numerator = u128::from(ratio.numerator());
+        let numerator = 2 * u128::from(ratio.numerator());
         if numerator == 0 {
             return None;
         }
-        let needed = (u128::from(cycles) * u128::from(ratio.denominator().get()))
-            .saturating_sub(u128::from(ratio.remainder()));
+        let needed = (u128::from(half_cycles) * u128::from(ratio.denominator().get()))
+            .saturating_sub(2 * u128::from(ratio.remainder()));
         Some(
             u64::try_from(needed.div_ceil(numerator))
                 .unwrap_or(u64::MAX)

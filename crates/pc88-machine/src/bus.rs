@@ -430,7 +430,7 @@ impl<M: Media> Bus<M> {
     /// Whether reading this main-CPU port has no side effect and returns the
     /// same value until the next deadline.
     pub(crate) fn is_stable_status(&self, port: u16) -> bool {
-        is_status_port(port) && (port as u8 != 0x44 || self.opna.main_status_is_stable())
+        is_status_port(port) && (!matches!(port as u8, 0x44 | 0x46) || self.opna.status_is_stable())
     }
 
     pub(crate) fn read_sub(&self, address: u16) -> u8 {
@@ -729,9 +729,7 @@ impl<M: Media> Bus<M> {
 
     pub(crate) fn handle_idle_drives(&mut self, at: GuestTick) {
         for unit in 0..2 {
-            if self.drive_busy(unit) {
-                self.disk_activity[usize::from(unit)] = Some(at);
-            } else {
+            if !self.drive_busy(unit) {
                 self.media.drive_idle(unit, at.value());
             }
         }
@@ -782,8 +780,8 @@ impl<M: Media> Bus<M> {
 
     /// Brings the devices from their own tick up to the CPUs' tick `until`.
     ///
-    /// `step_start` is where the CPUs' last step began. Drive activity is
-    /// stamped there, as it was when the devices followed every bus cycle.
+    /// `step_start` is where the CPUs' last step began. A pending disk change
+    /// takes effect there, as it did when the devices followed every bus cycle.
     pub(crate) fn catch_up(
         &mut self,
         until: GuestTick,
@@ -805,7 +803,7 @@ impl<M: Media> Bus<M> {
                 .and_then(|ticks| self.tick.checked_advance(ticks))
                 .unwrap_or(GuestTick::new(u64::MAX))
         };
-        let track_drives = self.drive_timing_visible();
+        let track_drives = self.media.needs_idle_notification();
         Deadlines {
             track_drives,
             boundary: after(Some(self.device_delta(track_drives))),
@@ -829,16 +827,12 @@ impl<M: Media> Bus<M> {
         self.pio.set_poll_boundary(Side::Sub, next);
     }
 
-    fn drive_timing_visible(&self) -> bool {
-        self.drive_busy(0) || self.drive_busy(1) || self.media.needs_idle_notification()
-    }
-
     fn next_device_delta(&self) -> u64 {
-        self.device_delta(self.dma_next.is_some() && self.drive_timing_visible())
+        self.device_delta(self.media.needs_idle_notification())
     }
 
     fn device_delta(&self, track_drives: bool) -> u64 {
-        // Keep individual DMA boundaries when drive timestamps are observable.
+        // Keep individual DMA boundaries while a disk change waits for a step.
         let dma = match self.dma_next {
             Some(deadline) if track_drives => {
                 deadline.value().saturating_sub(self.tick.value()).max(1)
@@ -866,7 +860,7 @@ impl<M: Media> Bus<M> {
     pub(crate) fn advance_to_boundary(
         &mut self,
         step: u64,
-        activity_at: GuestTick,
+        idle_at: GuestTick,
         emit: &mut impl FnMut(PcmSample),
     ) -> Result<(), ClockOverflow> {
         debug_assert!(step > 0 && step <= self.next_device_delta());
@@ -888,9 +882,15 @@ impl<M: Media> Bus<M> {
         if self.clock_600.advance(step).ok_or(ClockOverflow)? != 0 {
             self.irq.request(Source::PeriodicClock);
         }
+        // A busy drive stays so until a port access or the end of this step.
+        for unit in 0..2 {
+            if self.drive_busy(unit) {
+                self.disk_activity[usize::from(unit)] = Some(tick);
+            }
+        }
         self.fdc
             .advance(self.sub_clock.advance(step).ok_or(ClockOverflow)?);
-        self.handle_idle_drives(activity_at);
+        self.handle_idle_drives(idle_at);
         self.tick = tick;
         // The scanline sees all earlier bytes, but a transfer on the
         // scanline tick itself still follows the CRTC event.
@@ -1061,7 +1061,7 @@ impl<M: Media> Bus<M> {
 /// Main-CPU ports that only report keys, the calendar, sound flags or the
 /// CRTC. Port 40h changes at a scanline or with the calendar's output.
 pub(crate) fn is_status_port(port: u16) -> bool {
-    matches!(port as u8, 0..=0x0e | 0x40 | 0x44 | 0x51)
+    matches!(port as u8, 0..=0x0e | 0x40 | 0x44 | 0x46 | 0x51)
 }
 
 fn pio_port(port: u8) -> Port {
