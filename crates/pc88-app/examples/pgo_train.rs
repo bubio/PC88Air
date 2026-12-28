@@ -1,11 +1,11 @@
 //! Training load for profile-guided optimization of release packages.
 //!
-//! `scripts/build-windows.ps1` builds this with `-Cprofile-generate`, runs it
-//! and builds `pc88air` with the merged profile. The programs are small
-//! ROM-less loops, so no real ROM or disk is needed. They run through
-//! `Session`, the path the desktop and MCP take: `Machine<DiskMedia>` is
-//! instantiated in this crate, so its profile applies to the shipped
-//! executable as well.
+//! `scripts/build-windows.ps1` and `scripts/build-linux.sh` build this with
+//! `-Cprofile-generate`, run it and build `pc88air` with the merged profile.
+//! The programs are small ROM-less loops and one that does the work of a game,
+//! so no real ROM or disk is needed. They run through `Session`, the path the
+//! desktop and MCP take: `Machine<DiskMedia>` is instantiated in this crate,
+//! so its profile applies to the shipped executable as well.
 
 use std::num::NonZeroU32;
 
@@ -13,7 +13,10 @@ use pc88_app::{BootConfig, BootSource, CpuClock, Session, SessionMode};
 use pc88_machine::{DiskMedia, RomSet};
 
 /// Frames per scene and clock, through each of the two frame paths.
-const FRAMES: u32 = 150;
+const FRAMES: u32 = 30;
+
+/// Frames per clock and disk ROM of the program that resembles a game.
+const GAME_FRAMES: u32 = 200;
 
 fn rom(code: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; 32 * 1024];
@@ -53,7 +56,147 @@ fn programs() -> [&'static [u8]; 7] {
     ]
 }
 
+/// A program that resembles a game: it plays FM and SSG notes, waits for the
+/// retrace, copies to graphics memory, updates objects and signals the disk CPU.
+fn game() -> Vec<u8> {
+    let mut ports: Vec<[u8; 2]> = vec![
+        [0xff, 0x80], // PIO outputs
+        [0x31, 0x08], // graphics on
+        [0x64, 0x00],
+        [0x64, 0xf0],
+        [0x65, 0xff],
+        [0x65, 0x87],
+        [0x68, 0x04], // text DMA
+        [0x51, 0x20], // display on
+        [0xe6, 0x02],
+        [0xe4, 0x07], // retrace interrupt
+    ];
+    let mut opn = |register: u8, value: u8| ports.extend([[0x44, register], [0x45, value]]);
+    for channel in 0..3 {
+        for slot in 0..4 {
+            let at = channel + 4 * slot;
+            opn(0x30 + at, 1 + slot); // multiple
+            opn(0x40 + at, if slot == 3 { 8 } else { 32 }); // level
+            opn(0x50 + at, 0x1f); // attack
+            opn(0x60 + at, 0x08); // decay
+            opn(0x70 + at, 0x02); // sustain rate
+            opn(0x80 + at, 0x27); // sustain level, release
+        }
+        opn(0xa4 + channel, 0x22);
+        opn(0xa0 + channel, 0x69 + 16 * channel);
+        opn(0xb0 + channel, 0x28 + channel); // feedback, algorithm
+        opn(0x28, 0xf0 + channel); // key on
+        opn(2 * channel, 0xc0 + channel);
+        opn(2 * channel + 1, 1);
+        opn(8 + channel, 0x0c);
+    }
+    opn(7, 0x38); // SSG tones
+    let mut bytes = vec![0; 32 * 1024];
+    let mut put = |at: usize, code: &[u8]| bytes[at..at + code.len()].copy_from_slice(code);
+    put(0x00, &[0x18, 0x5e]); // JR 0060h
+    // INC (90F0h), set the interrupt level again, EI, RET.
+    put(
+        0x38,
+        &[
+            0xf5, 0xe5, 0x21, 0xf0, 0x90, 0x34, 0x3e, 0x07, 0xd3, 0xe4, 0xe1, 0xf1, 0xfb, 0xc9,
+        ],
+    );
+    // Write the port table, then IM 1 and EI.
+    put(
+        0x60,
+        &[0x31, 0xe0, 0x90, 0x21, 0x00, 0x01, 0x06, ports.len() as u8],
+    );
+    put(
+        0x68,
+        &[
+            0x4e, 0x23, 0x7e, 0x23, 0xed, 0x79, 0x10, 0xf8, 0xed, 0x56, 0xfb, 0x18, 0x0b,
+        ],
+    );
+    // Wait, then LDIR 512 bytes to graphics memory.
+    put(
+        0x80,
+        &[
+            0xcd, 0xc0, 0x00, 0xd3, 0x5c, 0x21, 0x00, 0x03, 0x11, 0x00, 0xc0,
+        ],
+    );
+    put(0x8b, &[0x01, 0x00, 0x02, 0xed, 0xb0, 0xd3, 0x5f]);
+    // Update 32 objects through IX.
+    put(0x92, &[0xdd, 0x21, 0x00, 0x91, 0x06, 0x20]);
+    put(
+        0x98,
+        &[
+            0xdd, 0x34, 0x00, 0xdd, 0x7e, 0x01, 0xdd, 0x86, 0x00, 0xdd, 0x77, 0x01,
+        ],
+    );
+    put(0xa4, &[0x11, 0x08, 0x00, 0xdd, 0x19, 0x10, 0xed]);
+    // Key a channel on or off from the counter, and pass it to the disk CPU.
+    put(
+        0xab,
+        &[
+            0x3e, 0x28, 0xd3, 0x44, 0x3a, 0xf0, 0x90, 0xe6, 0xf2, 0xd3, 0x45, 0xd3, 0xfe,
+        ],
+    );
+    put(0xb8, &[0x18, 0xc6]);
+    // Poll the sound chip and the retrace until it begins, then until it ends.
+    put(
+        0xc0,
+        &[0xdb, 0x44, 0x47, 0xdb, 0x40, 0xe6, 0x20, 0x28, 0xf7],
+    );
+    put(0xc9, &[0xdb, 0x40, 0xe6, 0x20, 0x20, 0xfa, 0xc9]);
+    put(0x100, ports.as_flattened());
+    for (i, byte) in bytes[0x300..0x500].iter_mut().enumerate() {
+        *byte = (i * 37) as u8;
+    }
+    bytes
+}
+
+/// Disk CPU programs that wait for the main CPU while counting down a timeout.
+/// The second one also moves a drive's head on each change.
+fn disk_waits() -> [Vec<u8>; 2] {
+    let wait = [
+        0x3e, 0x9b, 0xd3, 0xff, // PIO inputs
+        0x06, 0x00, 0xdb, 0xfe, 0xba, 0x20, 0x06, // until port C changes
+        0x05, 0x20, 0xf8, 0x2c, 0x18, 0xf3, // DEC B / JR NZ / INC L / JR
+        0x57, 0x34, // LD D,A / INC (HL)
+    ];
+    let seek = [
+        0x3e, 0x07, 0xd3, 0xfb, 0xaf, 0xd3, 0xfb, 0xfb, 0x76, // recalibrate, EI, HALT
+        0x3e, 0x08, 0xd3, 0xfb, 0xdb, 0xfb, 0xdb, 0xfb, 0xf3, // sense interrupt
+    ];
+    [
+        [&wait[..], &[0x18, 0xef]].concat(),
+        [&wait[..], &seek, &[0x18, 0xdd]].concat(),
+    ]
+}
+
+fn train_game() {
+    for cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for disk_rom in disk_waits().into_iter().chain([Vec::new()]) {
+            let roms = RomSet {
+                n88: game(),
+                disk_rom,
+                ..RomSet::default()
+            };
+            let config = BootConfig {
+                cpu_clock,
+                boot_source: BootSource::Rom,
+                ..BootConfig::default()
+            };
+            let mut session =
+                Session::new(config, SessionMode::Headless, roms, DiskMedia::default());
+            for _ in 0..GAME_FRAMES {
+                session.explicit_frame().expect("a frame");
+            }
+            // A program that stopped early would train the wrong code.
+            let machine = session.machine();
+            assert!(machine.peek_main_memory(0x90f0) > 100, "retrace interrupts");
+            assert!(machine.peek_main_memory(0x9100) > 100, "object updates");
+        }
+    }
+}
+
 fn main() {
+    train_game();
     let frames = NonZeroU32::new(FRAMES).expect("a positive frame count");
     for program in programs() {
         for cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
