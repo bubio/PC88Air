@@ -74,6 +74,11 @@ impl ExtRam {
         Some(self.banks[bank * BANK_BYTES + usize::from(address)])
     }
 
+    /// Whether the card hides main RAM from reads or writes.
+    pub(crate) fn is_mapped(&self) -> bool {
+        self.selected.is_some() && (self.read_enabled || self.write_enabled)
+    }
+
     /// The byte a write to `address` would replace, when it goes to the card.
     pub(crate) fn write_target(&self, address: u16) -> Option<u8> {
         let bank = self.selected.filter(|_| self.write_enabled)?;

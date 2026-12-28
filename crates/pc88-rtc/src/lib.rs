@@ -197,8 +197,26 @@ impl Rtc {
         if self.mode == 1 || self.mode == 2 {
             self.calendar_shift & 1 != 0
         } else {
-            self.subsecond >= self.ticks_per_second.get().div_ceil(2)
+            self.subsecond >= self.half_second()
         }
+    }
+
+    /// Ticks until time alone changes `data_out`, or `None` while only the
+    /// pins can change it.
+    pub fn ticks_until_data_out_change(&self) -> Option<u64> {
+        if self.mode == 1 || self.mode == 2 {
+            return None;
+        }
+        let edge = if self.data_out() {
+            self.ticks_per_second.get()
+        } else {
+            self.half_second()
+        };
+        Some(edge - self.subsecond)
+    }
+
+    fn half_second(&self) -> u64 {
+        self.ticks_per_second.get().div_ceil(2)
     }
 }
 

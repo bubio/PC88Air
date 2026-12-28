@@ -95,6 +95,23 @@ static LFO_SINE: LazyLock<[i32; 1024]> = LazyLock::new(|| {
     })
 });
 
+/// The operator tables, looked up once per batch: each access to a `LazyLock`
+/// costs 32-bit ARM a memory barrier.
+#[derive(Clone, Copy)]
+struct Tables {
+    sine_log: &'static [i32; 256],
+    amplitude: &'static [i32; 256],
+}
+
+impl Tables {
+    fn get() -> Self {
+        Self {
+            sine_log: &SINE_LOG,
+            amplitude: &AMPLITUDE,
+        }
+    }
+}
+
 #[derive(bincode::Encode, bincode::Decode, Clone, Copy, Debug, Default)]
 struct Pitch {
     f_number: u16,
@@ -330,7 +347,7 @@ impl Operator {
         }
     }
 
-    fn sample(&mut self, modulation: i32, pm: f64, am: i32) -> i32 {
+    fn sample(&mut self, modulation: i32, pm: f64, am: i32, tables: Tables) -> i32 {
         if !self.active() {
             return 0;
         }
@@ -339,7 +356,7 @@ impl Operator {
             self.step
         } else {
             let reference_step = self.step / PHASE_UNIT as u32;
-            let delta = (f64::from(reference_step) * pm).round() as i64;
+            let delta = i64::from(round(f64::from(reference_step) * pm));
             let step = (i64::from(reference_step) + delta).clamp(0, REFERENCE_PHASE_RANGE - 1);
             (step as u64 * PHASE_UNIT) as u32
         };
@@ -356,11 +373,11 @@ impl Operator {
             self.level
         };
         let am = if self.decay & 128 != 0 { am } else { 0 };
-        let log = SINE_LOG[quadrant] + level * 4 + i32::from(self.total_level) * 32 + am;
+        let log = tables.sine_log[quadrant] + level * 4 + i32::from(self.total_level) * 32 + am;
         let amplitude = if log >= (13 << 8) {
             0
         } else {
-            AMPLITUDE[log as usize & 255] >> (log >> 8)
+            tables.amplitude[log as usize & 255] >> (log >> 8)
         };
         if index & 512 == 0 {
             amplitude
@@ -411,7 +428,7 @@ impl Channel {
         }
     }
 
-    fn sample(&mut self, lfo: (i32, i32)) -> i32 {
+    fn sample(&mut self, lfo: (i32, i32), tables: Tables) -> i32 {
         let algorithm = usize::from(self.algorithm & 7);
         let (pm, am) = if lfo == (0, 0) {
             (0.0, 0)
@@ -422,7 +439,7 @@ impl Channel {
                     * LOG_PITCH_PER_CENT;
             let am = LFO_AM_DB[usize::from((self.stereo >> 4) & 3)] * f64::from(lfo.1) / 1024.0
                 * ATTENUATION_PER_DB;
-            (pm, am.round() as i32)
+            (pm, round(am))
         };
         let feedback = (self.algorithm >> 3) & 7;
         let input = if feedback == 0 {
@@ -432,7 +449,10 @@ impl Channel {
         };
         // OP1 routes its previous sample. OP3 also reads OP2's previous sample.
         let previous_op1 = self.feedback[0];
-        self.feedback = [self.operators[0].sample(input, pm, am), previous_op1];
+        self.feedback = [
+            self.operators[0].sample(input, pm, am, tables),
+            previous_op1,
+        ];
         let mut output = [previous_op1, 0, 0, 0];
         for index in 1..4 {
             let mask = INPUTS[algorithm][index - 1];
@@ -442,7 +462,7 @@ impl Channel {
                 mix_mask(&output[..index], mask)
             };
             let input = routed >> 1;
-            output[index] = self.operators[index].sample(input, pm, am);
+            output[index] = self.operators[index].sample(input, pm, am, tables);
         }
         self.previous_op2 = output[1];
         mix_mask(&output, CARRIERS[algorithm])
@@ -451,6 +471,14 @@ impl Channel {
     fn active(&self) -> bool {
         self.feedback[0] != 0 || self.operators.iter().any(Operator::active)
     }
+}
+
+/// Rounds half away from zero like `f64::round`, which some hosts lack an
+/// instruction for. The value must fit in `i32`.
+fn round(value: f64) -> i32 {
+    let whole = value as i32;
+    let fraction = value - f64::from(whole);
+    whole + i32::from(fraction >= 0.5) - i32::from(fraction <= -0.5)
 }
 
 fn mix_mask(samples: &[i32], mask: u8) -> i32 {
@@ -614,10 +642,7 @@ impl Fm {
     }
 
     pub(super) fn advance(&mut self, cycles: u64) {
-        let total =
-            u128::from(cycles) * u128::from(REFERENCE_FM_RATE) + u128::from(self.clock_remainder);
-        let steps = (total / u128::from(REFERENCE_HZ)) as u64;
-        self.clock_remainder = (total % u128::from(REFERENCE_HZ)) as u64;
+        let steps = self.advance_clock(cycles);
         if steps == 0 {
             return;
         }
@@ -631,6 +656,7 @@ impl Fm {
                 .wrapping_add(lfo_step.wrapping_mul(steps as u32));
             return;
         }
+        let tables = Tables::get();
         for _ in 0..steps {
             self.lfo_phase = self.lfo_phase.wrapping_add(lfo_step);
             let lfo = if lfo_step == 0 {
@@ -644,7 +670,7 @@ impl Fm {
                 if !channel.active() {
                     continue;
                 }
-                let sample = channel.sample(lfo);
+                let sample = channel.sample(lfo, tables);
                 if index >= 3 && !self.six_channels {
                     continue;
                 }
@@ -663,15 +689,34 @@ impl Fm {
         }
     }
 
+    /// Converts reference cycles to FM steps.
+    fn advance_clock(&mut self, cycles: u64) -> u64 {
+        let total =
+            u128::from(cycles) * u128::from(REFERENCE_FM_RATE) + u128::from(self.clock_remainder);
+        // Most advances are short, and 32-bit hosts divide wider values slowly.
+        if let Ok(total) = u32::try_from(total) {
+            self.clock_remainder = u64::from(total % REFERENCE_HZ as u32);
+            return u64::from(total / REFERENCE_HZ as u32);
+        }
+        self.clock_remainder = (total % u128::from(REFERENCE_HZ)) as u64;
+        (total / u128::from(REFERENCE_HZ)) as u64
+    }
+
     fn record_output(&mut self, output: [i32; 2]) {
         self.output_history = [output, self.output_history[0], self.output_history[1]];
     }
 
     pub(super) fn sample(&self, chip: SoundChip, pcm_remainder: u64) -> [i32; 2] {
-        let pcm_rate = PCM_RATE_HZ as i64;
-        let phase = (self.clock_remainder as i64 * pcm_rate
-            - (pcm_remainder * REFERENCE_FM_RATE) as i64)
-            / REFERENCE_HZ as i64;
+        // Both remainders are below REFERENCE_HZ. The rates share a factor of
+        // 100, without which the products fit in 32 bits.
+        const {
+            assert!(PCM_RATE_HZ.is_multiple_of(100) && REFERENCE_FM_RATE.is_multiple_of(100));
+            assert!(REFERENCE_HZ * (PCM_RATE_HZ / 100) <= i32::MAX as u64);
+        }
+        let pcm_rate = PCM_RATE_HZ as i32;
+        let phase = (self.clock_remainder as i32 * (pcm_rate / 100)
+            - pcm_remainder as i32 * (REFERENCE_FM_RATE / 100) as i32)
+            / (REFERENCE_HZ / 100) as i32;
         // The most recent FM step can follow PCM within the same guest cycle.
         let newest = usize::from(phase < 0);
         let weight = phase.rem_euclid(pcm_rate);
@@ -685,7 +730,13 @@ impl Fm {
         std::array::from_fn(|side| {
             let previous = gain(self.output_history[newest + 1][side]);
             let latest = gain(self.output_history[newest][side]);
-            previous + (i64::from(latest - previous) * weight / pcm_rate) as i32
+            let scaled = i64::from(latest - previous) * i64::from(weight);
+            // Quiet differences avoid the slow 64-bit division of 32-bit hosts.
+            previous
+                + i32::try_from(scaled).map_or_else(
+                    |_| (scaled / i64::from(pcm_rate)) as i32,
+                    |scaled| scaled / pcm_rate,
+                )
         })
     }
 }
@@ -693,6 +744,17 @@ impl Fm {
 #[cfg(test)]
 mod tests {
     use super::envelope_increment;
+
+    #[test]
+    fn rounding_matches_f64_round() {
+        let near = [0.5, 1.5, 2.5, 0.499_999_999_999_999_94, 8_388_607.5];
+        let spread = (0..4_000).map(|index| f64::from(index) * 0.123_456_7);
+        for value in near.into_iter().chain(spread) {
+            for value in [value, -value] {
+                assert_eq!(f64::from(super::round(value)), value.round(), "{value}");
+            }
+        }
+    }
 
     #[test]
     fn the_highest_envelope_rates_share_a_plateau() {

@@ -68,3 +68,24 @@ fn analog_background_is_independent_and_mono_400_selects_the_second_plane() {
     assert_eq!(row.palette[0].channels(), [0, 0, 0]);
     assert!(video.raster_line(400, RasterMode::Mono400).is_none());
 }
+
+#[test]
+fn every_kind_of_write_marks_its_row_as_changed() {
+    let mut video = Video::default();
+    assert!(video.row_changed(199));
+    let writes: [fn(&mut Video, usize); 3] = [
+        |video, at| assert!(video.write_plane(Plane::Green, at, 0)),
+        |video, at| assert!(video.write_alu(at, 0xff, 0, 0)),
+        |video, at| assert!(video.write_alu(at, 0, 0, 0x10)),
+    ];
+    for write in writes {
+        for row in [0, 1, 99, 199] {
+            for column in [0, 79] {
+                video.clear_changes();
+                assert!((0..200).all(|row| !video.row_changed(row)));
+                write(&mut video, row * 80 + column);
+                assert!(video.row_changed(row));
+            }
+        }
+    }
+}

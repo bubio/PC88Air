@@ -129,3 +129,23 @@ fn parallel_transfer_reads_the_legacy_five_bytes() {
     }
     assert_eq!(&read.to_le_bytes()[..5], &[0x58, 0x59, 0x23, 0x28, 0x23]);
 }
+
+#[test]
+fn the_next_output_change_is_predicted_to_the_tick() {
+    for ticks_per_second in [4, 5] {
+        let clock = NonZeroU64::new(ticks_per_second).unwrap();
+        let mut rtc = Rtc::new(fixture(), clock).unwrap();
+        for _ in 0..4 {
+            let before = rtc.data_out();
+            let ticks = rtc.ticks_until_data_out_change().unwrap();
+            rtc.advance_ticks(ticks - 1);
+            assert_eq!(rtc.data_out(), before);
+            assert_eq!(rtc.ticks_until_data_out_change(), Some(1));
+            rtc.advance_ticks(1);
+            assert_ne!(rtc.data_out(), before);
+        }
+        // The shift register drives the output, so only the pins change it.
+        execute(&mut rtc, 1);
+        assert_eq!(rtc.ticks_until_data_out_change(), None);
+    }
+}

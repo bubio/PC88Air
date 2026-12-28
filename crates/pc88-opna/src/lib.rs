@@ -73,13 +73,15 @@ impl Timer {
             return false;
         }
         let total = u128::from(self.elapsed) + u128::from(cycles);
-        let period = u128::from(period);
-        let overflowed = total >= period;
-        if self.flag_enabled && unmasked && overflowed {
+        if total < u128::from(period) {
+            self.elapsed = total as u64;
+            return false;
+        }
+        if self.flag_enabled && unmasked {
             self.flag = true;
         }
-        self.elapsed = (total % period) as u64;
-        overflowed
+        self.elapsed = (total % u128::from(period)) as u64;
+        true
     }
 }
 
@@ -285,6 +287,12 @@ impl Opna {
         }
     }
 
+    /// Whether both status registers stay the same until the next flag change
+    /// or register write. The busy flag also clears with time.
+    pub fn status_is_stable(&self) -> bool {
+        self.busy_ticks == 0
+    }
+
     fn mark_fm_busy(&mut self, address: u8, chip_clocks: u128) {
         if !(0x21..=0xb6).contains(&address) {
             return;
@@ -358,9 +366,11 @@ impl Opna {
             elapsed += step;
             if sample_due {
                 // Invert the clock ratio to find the first guest tick that reaches this sample.
-                let guest_offset = (u128::from(elapsed) * u128::from(ratio.denominator().get())
-                    - u128::from(ratio.remainder()))
-                .div_ceil(u128::from(ratio.numerator())) as u64;
+                let guest_offset = div_ceil(
+                    u128::from(elapsed) * u128::from(ratio.denominator().get())
+                        - u128::from(ratio.remainder()),
+                    u128::from(ratio.numerator()),
+                ) as u64;
                 let [left, right] = self.fm.sample(self.chip, self.pcm_phase);
                 let ssg = self.ssg.sample();
                 let [rhythm_left, rhythm_right] = self.rhythm.sample();
@@ -407,8 +417,9 @@ impl Opna {
     }
 
     fn advance_toward_sample(&mut self, cycles: u64) -> (u64, bool) {
-        let until_sample = (REFERENCE_HZ - self.pcm_phase).div_ceil(PCM_RATE_HZ);
-        let step = cycles.min(until_sample);
+        const { assert!(REFERENCE_HZ <= u32::MAX as u64) };
+        let until_sample = ((REFERENCE_HZ - self.pcm_phase) as u32).div_ceil(PCM_RATE_HZ as u32);
+        let step = cycles.min(u64::from(until_sample));
         self.advance_device(step);
         self.pcm_phase += step * PCM_RATE_HZ;
         let sample_due = self.pcm_phase >= REFERENCE_HZ;
@@ -432,26 +443,24 @@ impl Opna {
     /// change may first be observed, or `None` while only a register access can
     /// change the status flags.
     pub fn ticks_until_flag_change(&self) -> Option<u64> {
-        if self.adpcm.may_change_flags() || self.adpcm.has_audio() {
-            // Keep the per-step split while ADPCM runs; only splits of FM, SSG
-            // and the timers are known to leave the result unchanged.
-            return Some(1);
-        }
-        let cycles = self
+        let timers = self
             .timer_periods()
             .into_iter()
             .zip(&self.timers)
             .filter(|(_, timer)| timer.running)
-            .map(|(period, timer)| period.saturating_sub(timer.elapsed).max(1))
-            .min()?;
-        // The fewest ticks whose converted cycle count reaches `cycles`.
+            .map(|(period, timer)| 2 * period.saturating_sub(timer.elapsed).max(1));
+        // ADPCM has already advanced through the half cycle in progress.
+        let half = u64::from(AdpcmClock::half_cycle(self.clock_ratio));
+        let adpcm = self.adpcm.half_cycles_until_status_change();
+        let half_cycles = timers.chain(adpcm.map(|until| until + half)).min()?;
+        // The fewest ticks whose converted time reaches `half_cycles`.
         let ratio = self.clock_ratio;
-        let numerator = u128::from(ratio.numerator());
+        let numerator = 2 * u128::from(ratio.numerator());
         if numerator == 0 {
             return None;
         }
-        let needed = (u128::from(cycles) * u128::from(ratio.denominator().get()))
-            .saturating_sub(u128::from(ratio.remainder()));
+        let needed = (u128::from(half_cycles) * u128::from(ratio.denominator().get()))
+            .saturating_sub(2 * u128::from(ratio.remainder()));
         Some(
             u64::try_from(needed.div_ceil(numerator))
                 .unwrap_or(u64::MAX)
@@ -509,6 +518,14 @@ impl Opna {
             (true, false) => Some(IrqEdge::Cleared),
             _ => None,
         }
+    }
+}
+
+/// Divides in 32 bits if it can, since 32-bit hosts divide wider values slowly.
+fn div_ceil(dividend: u128, divisor: u128) -> u128 {
+    match (u32::try_from(dividend), u32::try_from(divisor)) {
+        (Ok(dividend), Ok(divisor)) => dividend.div_ceil(divisor).into(),
+        _ => dividend.div_ceil(divisor),
     }
 }
 
