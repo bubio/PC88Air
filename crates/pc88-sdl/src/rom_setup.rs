@@ -1,3 +1,4 @@
+use std::ffi::CStr;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
@@ -9,7 +10,9 @@ use sdl3::keyboard::Scancode;
 use sdl3::mouse::MouseButton;
 use sdl3::pixels::Color;
 use sdl3::render::{FRect, WindowCanvas, create_renderer};
+use sdl3::sys::locale::SDL_GetPreferredLocales;
 use sdl3::sys::render::SDL_RendererLogicalPresentation;
+use sdl3::sys::stdinc::SDL_free;
 use sdl3::video::Window;
 
 use crate::controls::{CURSOR, draw_sjis, problem};
@@ -52,45 +55,133 @@ enum Action {
     Quit,
 }
 
-/// Each choice with its label and explanation, from top to bottom.
-const BUTTONS: [(Action, &str, &str); 5] = [
-    (
-        Action::BuiltIn,
-        "ROMなしで始める",
-        "同梱のゲーム用。games のD88をドロップして遊べます。",
-    ),
-    (
-        Action::ChooseFolder,
-        "ROMフォルダーを選択",
-        "N88.ROM の入ったフォルダーを選びます。",
-    ),
-    (
-        Action::Open(PBIOS),
-        "PBIOS の配布ページを開く",
-        "ディスク起動用の互換ROMです。",
-    ),
-    (
-        Action::Open(BEHAVIOR),
-        "PC88Behavior の配布ページを開く",
-        "BASICにも対応した互換ROMです。",
-    ),
-    (Action::Quit, "終了", ""),
+/// The choices from top to bottom.
+const BUTTONS: [Action; 5] = [
+    Action::BuiltIn,
+    Action::ChooseFolder,
+    Action::Open(PBIOS),
+    Action::Open(BEHAVIOR),
+    Action::Quit,
 ];
 
-const COMPATIBILITY: &str = "互換ROMでは動作しないソフトがあります。";
-/// How the native folder dialog reaches hidden folders. SDL has no option to
-/// show them, and the Linux and macOS dialogs do not mention their shortcuts.
-const HIDDEN_FOLDERS: &str = if cfg!(target_os = "linux") {
-    "隠しフォルダーは選択画面で Ctrl+H、パス入力は Ctrl+L"
-} else if cfg!(target_os = "macos") {
-    "隠しフォルダーは選択画面で Command+Shift+.（ピリオド）"
-} else {
-    ""
+/// The window's words in one language.
+struct Text {
+    title: &'static str,
+    /// The label and explanation of each of `BUTTONS`.
+    buttons: [(&'static str, &'static str); BUTTONS.len()],
+    compatibility: &'static str,
+    /// How the native folder dialog reaches hidden folders. SDL has no option
+    /// to show them, and the Linux and macOS dialogs do not mention their
+    /// shortcuts.
+    hidden_folders: &'static str,
+    rom_missing: &'static str,
+    page_opened: &'static str,
+    page_failed: &'static str,
+    folder_without_rom: &'static str,
+    folder_failed: &'static str,
+}
+
+static JAPANESE: Text = Text {
+    title: "PC88Air — ROMの設定",
+    buttons: [
+        (
+            "ROMなしで始める",
+            "同梱のゲーム用。games のD88をドロップして遊べます。",
+        ),
+        (
+            "ROMフォルダーを選択",
+            "N88.ROM の入ったフォルダーを選びます。",
+        ),
+        ("PBIOS の配布ページを開く", "ディスク起動用の互換ROMです。"),
+        (
+            "PC88Behavior の配布ページを開く",
+            "BASICにも対応した互換ROMです。",
+        ),
+        ("終了", ""),
+    ],
+    compatibility: "互換ROMでは動作しないソフトがあります。",
+    hidden_folders: if cfg!(target_os = "linux") {
+        "隠しフォルダーは選択画面で Ctrl+H、パス入力は Ctrl+L"
+    } else if cfg!(target_os = "macos") {
+        "隠しフォルダーは選択画面で Command+Shift+.（ピリオド）"
+    } else {
+        ""
+    },
+    rom_missing: "BIOS ROM（N88.ROM）が見つかりません。\nBASICや同梱以外のゲームにはBIOS ROMが必要です。",
+    page_opened: "互換ROMを用意したら、この画面に戻ってください。",
+    page_failed: "ブラウザーで開けませんでした。",
+    folder_without_rom: "選んだフォルダーに N88.ROM がありません。",
+    folder_failed: "フォルダーを選択できませんでした。",
 };
+
+static ENGLISH: Text = Text {
+    title: "PC88Air — ROM Setup",
+    buttons: [
+        (
+            "Start without a ROM",
+            "For the bundled games: drop a D88 from games/.",
+        ),
+        ("Choose a ROM folder", "Pick the folder that holds N88.ROM."),
+        (
+            "Open the PBIOS download page",
+            "A compatible ROM for starting disks.",
+        ),
+        (
+            "Open the PC88Behavior download page",
+            "A compatible ROM that also supports BASIC.",
+        ),
+        ("Quit", ""),
+    ],
+    compatibility: "Some software does not run on compatible ROMs.",
+    hidden_folders: if cfg!(target_os = "linux") {
+        "Folder dialog: Ctrl+H hidden folders, Ctrl+L enter a path"
+    } else if cfg!(target_os = "macos") {
+        "Folder dialog: Command+Shift+. shows hidden folders"
+    } else {
+        ""
+    },
+    rom_missing: "No BIOS ROM (N88.ROM) was found.\nBASIC and games other than the bundled ones need it.",
+    page_opened: "Come back to this window once you have the ROM.",
+    page_failed: "Could not open the browser.",
+    folder_without_rom: "The folder you chose has no N88.ROM.",
+    folder_failed: "Could not choose a folder.",
+};
+
+impl Text {
+    /// Japanese if it is the user's first language, or else English.
+    fn for_language(language: Option<&str>) -> &'static Self {
+        if language == Some("ja") {
+            &JAPANESE
+        } else {
+            &ENGLISH
+        }
+    }
+}
+
+/// The ISO 639 code of the language the OS prefers, if it reports one.
+fn preferred_language() -> Option<String> {
+    let mut count = 0;
+    // SAFETY: SDL returns null or an array of `count` valid locales in one
+    // allocation, which stays alive until the `SDL_free` below.
+    unsafe {
+        let locales = SDL_GetPreferredLocales(&raw mut count);
+        if locales.is_null() {
+            return None;
+        }
+        let language = (count > 0).then(|| {
+            CStr::from_ptr((**locales).language)
+                .to_string_lossy()
+                .into_owned()
+        });
+        SDL_free(locales.cast());
+        language
+    }
+}
 
 type FolderResult = Result<Vec<PathBuf>, DialogError>;
 
 struct Setup {
+    text: &'static Text,
     cursor: usize,
     notice: String,
     folder: Option<Receiver<FolderResult>>,
@@ -103,8 +194,9 @@ struct Setup {
 pub fn set_up_rom() -> Result<RomSetup, String> {
     let sdl = sdl3::init().map_err(problem)?;
     let video = sdl.video().map_err(problem)?;
+    let words = Text::for_language(preferred_language().as_deref());
     let mut window = video
-        .window("PC88Air — ROMの設定", WIDTH as u32, HEIGHT as u32)
+        .window(words.title, WIDTH as u32, HEIGHT as u32)
         .position_centered()
         .resizable()
         .build()
@@ -123,7 +215,7 @@ pub fn set_up_rom() -> Result<RomSetup, String> {
         )
         .map_err(problem)?;
     let mut events = sdl.event_pump().map_err(problem)?;
-    let mut setup = Setup::new();
+    let mut setup = Setup::new(words);
     loop {
         setup.draw(&mut canvas)?;
         if !canvas.present() {
@@ -159,7 +251,7 @@ pub fn set_up_rom() -> Result<RomSetup, String> {
                     ..
                 } => hit(&canvas, x, y).map(|index| {
                     setup.cursor = index;
-                    BUTTONS[index].0
+                    BUTTONS[index]
                 }),
                 _ => None,
             };
@@ -183,11 +275,11 @@ fn moves_cursor(code: Scancode) -> bool {
 }
 
 impl Setup {
-    fn new() -> Self {
+    fn new(text: &'static Text) -> Self {
         Self {
+            text,
             cursor: 0,
-            notice: "BIOS ROM（N88.ROM）が見つかりません。\nBASICや同梱以外のゲームにはBIOS ROMが必要です。"
-                .into(),
+            notice: text.rom_missing.into(),
             folder: None,
         }
     }
@@ -197,7 +289,7 @@ impl Setup {
             Scancode::Up => self.cursor = (self.cursor + BUTTONS.len() - 1) % BUTTONS.len(),
             Scancode::Down | Scancode::Tab => self.cursor = (self.cursor + 1) % BUTTONS.len(),
             Scancode::Return | Scancode::KpEnter | Scancode::Space => {
-                return Some(BUTTONS[self.cursor].0);
+                return Some(BUTTONS[self.cursor]);
             }
             Scancode::Escape => return Some(Action::Quit),
             _ => {}
@@ -223,8 +315,8 @@ impl Setup {
             }
             Action::Open(url) => {
                 self.notice = match sdl3::url::open_url(url) {
-                    Ok(()) => "互換ROMを用意したら、この画面に戻ってください。".into(),
-                    Err(_) => format!("ブラウザーで開けませんでした。\n{url}"),
+                    Ok(()) => self.text.page_opened.into(),
+                    Err(_) => format!("{}\n{url}", self.text.page_failed),
                 };
             }
         }
@@ -249,9 +341,9 @@ impl Setup {
                 if path.join("N88.ROM").is_file() {
                     return Some(RomSetup::Folder(path));
                 }
-                self.notice = "選んだフォルダーに N88.ROM がありません。".into();
+                self.notice = self.text.folder_without_rom.into();
             }
-            Err(error) => self.notice = format!("フォルダーを選択できませんでした。\n{error}"),
+            Err(error) => self.notice = format!("{}\n{error}", self.text.folder_failed),
         }
         None
     }
@@ -262,7 +354,7 @@ impl Setup {
         for (row, line) in wrap(&self.notice).iter().take(NOTICE_LINES).enumerate() {
             text(canvas, line, MARGIN, 10 + row as i32 * LINE_HEIGHT)?;
         }
-        for (index, (_, label, detail)) in BUTTONS.iter().enumerate() {
+        for (index, (label, detail)) in self.text.buttons.iter().enumerate() {
             let y = BUTTON_Y + index as i32 * BUTTON_PITCH;
             let face = if index == self.cursor { CURSOR } else { BUTTON };
             fill(canvas, BORDER, y, 0)?;
@@ -274,8 +366,13 @@ impl Setup {
                 text(canvas, detail, MARGIN + 26, y + 25)?;
             }
         }
-        text(canvas, COMPATIBILITY, MARGIN, FOOTER_Y)?;
-        text(canvas, HIDDEN_FOLDERS, MARGIN, FOOTER_Y + LINE_HEIGHT)
+        text(canvas, self.text.compatibility, MARGIN, FOOTER_Y)?;
+        text(
+            canvas,
+            self.text.hidden_folders,
+            MARGIN,
+            FOOTER_Y + LINE_HEIGHT,
+        )
     }
 }
 
@@ -354,14 +451,39 @@ mod tests {
 
     #[test]
     fn fixed_text_fits_the_window() {
-        for (_, label, detail) in BUTTONS {
-            assert!(cells(label) * 8 + 20 <= CELLS * 8, "{label}");
-            assert!(cells(detail) * 8 + 36 <= CELLS * 8, "{detail}");
+        for words in [&JAPANESE, &ENGLISH] {
+            for (label, detail) in words.buttons {
+                assert!(cells(label) * 8 + 20 <= CELLS * 8, "{label}");
+                assert!(cells(detail) * 8 + 36 <= CELLS * 8, "{detail}");
+            }
+            // Fixed lines fit whole: wrapping would split English words.
+            for line in [
+                words.compatibility,
+                words.hidden_folders,
+                words.page_opened,
+                words.page_failed,
+                words.folder_without_rom,
+                words.folder_failed,
+            ]
+            .into_iter()
+            .chain(words.rom_missing.lines())
+            {
+                assert!(cells(line) <= CELLS, "{line}");
+            }
+            assert!(words.rom_missing.lines().count() <= NOTICE_LINES);
         }
-        for line in [COMPATIBILITY, HIDDEN_FOLDERS] {
-            assert!(cells(line) <= CELLS, "{line}");
+    }
+
+    #[test]
+    fn only_a_japanese_system_gets_japanese_text() {
+        for (language, title) in [
+            (Some("ja"), JAPANESE.title),
+            (Some("en"), ENGLISH.title),
+            (Some("fr"), ENGLISH.title),
+            (None, ENGLISH.title),
+        ] {
+            assert_eq!(Text::for_language(language).title, title, "{language:?}");
         }
-        assert!(wrap(&Setup::new().notice).len() <= NOTICE_LINES);
     }
 
     #[test]
@@ -374,7 +496,7 @@ mod tests {
 
     #[test]
     fn keys_move_through_the_choices_and_pick_one() {
-        let mut setup = Setup::new();
+        let mut setup = Setup::new(&ENGLISH);
         assert_eq!(setup.key(Scancode::Return), Some(Action::BuiltIn));
         assert_eq!(setup.key(Scancode::Down), None);
         assert_eq!(setup.key(Scancode::Return), Some(Action::ChooseFolder));
@@ -393,15 +515,15 @@ mod tests {
 
     #[test]
     fn a_folder_without_the_rom_keeps_the_window_open() {
-        let mut setup = Setup::new();
+        let mut setup = Setup::new(&ENGLISH);
         let missing = std::env::temp_dir().join("pc88air-no-such-folder");
         assert_eq!(setup.finish_folder(Ok(vec![missing])), None);
-        assert!(setup.notice.contains("N88.ROM がありません"));
+        assert_eq!(setup.notice, ENGLISH.folder_without_rom);
     }
 
     #[test]
     fn canceling_the_folder_dialog_keeps_the_notice() {
-        let mut setup = Setup::new();
+        let mut setup = Setup::new(&ENGLISH);
         let before = setup.notice.clone();
         assert_eq!(setup.finish_folder(Ok(Vec::new())), None);
         assert_eq!(setup.notice, before);
