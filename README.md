@@ -77,7 +77,7 @@ The one battery we can't include is the PC-8801 BIOS ROM. PC88Air has a small bo
 
    Raspberry Pi 4 or later is recommended.
 
-2. If you have no BIOS ROM, choose 「ROMなしで始める」 (start without a ROM). If you have one, choose 「ROMフォルダーを選択」 and the folder that holds `N88.ROM`. The same screen has buttons for the two download pages above.
+2. If you have no BIOS ROM, choose "Start without a ROM". If you have one, choose "Choose a ROM folder" and the folder that holds `N88.ROM`. The same screen has buttons for the two download pages above.
 3. Drop a game from `games/` onto the window, for example `games/flappy88/flappy88.d88`. The screen stays black for a few seconds while it loads.
 
 The next time, just start PC88Air: it picks up where you left off. `Ctrl+F11` opens the menu for disks, CPU clock and BASIC mode.
