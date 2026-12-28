@@ -15,11 +15,12 @@ use pc88_app::{Drive, MAX_STATE_BYTES};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::Tool;
+use crate::speed::{self, fnv1a};
 use crate::tools::{
     Args, Contents, Reply, boot, disk_name, execution_error, file_name, reason, screen, text,
 };
 
-type Interrupt<'a> = Option<&'a dyn Fn() -> bool>;
+pub(crate) type Interrupt<'a> = Option<&'a dyn Fn() -> bool>;
 
 /// Runs the tools of this module; `None` for the others.
 pub(crate) fn call(
@@ -37,6 +38,7 @@ pub(crate) fn call(
         Tool::WaitFor => return Some(wait_for(args, session, interrupt)),
         Tool::CaptureAudio => capture_audio(args, session, interrupt),
         Tool::RunSequence => run_sequence(args, session, interrupt),
+        Tool::MeasureSpeed => speed::measure(args, session, interrupt),
         Tool::SaveState => save_state(args, session),
         Tool::LoadState => load_state(args, session, storage),
         _ => return None,
@@ -316,19 +318,21 @@ impl Rect {
 
     /// FNV-1a over the region's RGB bytes, independent of host and build.
     fn hash(self, frame: &Frame) -> String {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for pixel in self.pixels(frame) {
-            for byte in &pixel.to_be_bytes()[1..] {
-                hash ^= u64::from(*byte);
-                hash = hash.wrapping_mul(0x0100_0000_01b3);
-            }
-        }
-        format!("{hash:016x}")
+        let bytes = self.pixels(frame).into_iter().flat_map(|pixel| {
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            [red, green, blue]
+        });
+        format!("{:016x}", fnv1a(bytes))
     }
 }
 
 fn current_frame(session: &Session) -> Frame {
     session.observe_screen().value
+}
+
+/// The whole screen's hash, as `wait_for` reports it.
+pub(crate) fn screen_hash(session: &Session) -> String {
+    Rect::SCREEN.hash(&current_frame(session))
 }
 
 enum Condition<'a> {

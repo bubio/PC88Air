@@ -45,10 +45,36 @@ pub(crate) struct Deadlines {
     pub(crate) track_drives: bool,
     /// A device event. The scheduler ends a CPU step here.
     pub(crate) boundary: GuestTick,
-    /// The earliest sound-chip flag change. The step that reaches it catches
-    /// up at its end, where the per-cycle schedule also raised the IRQ.
-    pub(crate) sound_flags: GuestTick,
+    /// The earliest change of a sound-chip flag or of the calendar's output
+    /// on port 40h. The step that reaches it catches up at its end, where the
+    /// per-cycle schedule also raised the IRQ.
+    pub(crate) input_change: GuestTick,
 }
+
+/// How far the FDC is ahead of `Bus::tick`. Runs end with it at zero, so state
+/// files leave it out.
+#[derive(Debug, Default)]
+struct FdcLead(u64);
+
+impl bincode::Encode for FdcLead {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        _: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        debug_assert_eq!(self.0, 0);
+        Ok(())
+    }
+}
+
+impl<Context> bincode::Decode<Context> for FdcLead {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        _: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        Ok(Self::default())
+    }
+}
+
+bincode::impl_borrow_decode!(FdcLead);
 
 #[derive(bincode::Encode, bincode::Decode, Debug)]
 pub(crate) struct Bus<M> {
@@ -86,6 +112,7 @@ pub(crate) struct Bus<M> {
     compat: CompatDisk,
     clock_600: ClockRatio,
     sub_clock: ClockRatio,
+    fdc_lead: FdcLead,
     dma_next: Option<GuestTick>,
     port10: u8,
     pub(crate) port30: u8,
@@ -169,6 +196,7 @@ impl<M: Media> Bus<M> {
             compat: CompatDisk::default(),
             clock_600: ClockRatio::new(600, SECOND),
             sub_clock: BASE_RATIO,
+            fdc_lead: FdcLead::default(),
             tick: GuestTick::default(),
             disk_activity: [None; 2],
             audio_origin: GuestTick::default(),
@@ -405,6 +433,89 @@ impl<M: Media> Bus<M> {
             let offset = self.ram_address(address);
             self.main_ram[offset] = value;
         }
+    }
+
+    /// Whether a write would leave every byte of main and text RAM as it is.
+    pub(crate) fn already_holds(&self, address: u16, value: u8) -> bool {
+        if address < 0x8000
+            && let Some(current) = self
+                .ext_ram
+                .as_ref()
+                .and_then(|ram| ram.write_target(address))
+        {
+            return current == value;
+        }
+        if address >= 0xc000 && self.graphics_selected() {
+            return true;
+        }
+        if self.text_selected(address) {
+            return self.text_ram[usize::from(address - 0xf000)] == value;
+        }
+        self.main_ram[self.ram_address(address)] == value
+    }
+
+    /// The first address and the length of the main RAM that the main CPU
+    /// accesses without decoding: nothing hides it, and `ram_read_wait` is its
+    /// WAIT. It changes only at this CPU's own ports.
+    pub(crate) fn plain_ram(&self) -> (u16, u32) {
+        if !self.stable_ram_wait() {
+            return (0, 0);
+        }
+        let first = if self.port31 & 6 == 0 {
+            0x8400 // after the text window
+        } else if self.port31 & 2 == 0 || self.ext_ram.as_ref().is_some_and(ExtRam::is_mapped) {
+            0x8000
+        } else {
+            0
+        };
+        let end = if self.graphics_selected() {
+            0xc000
+        } else if self.text_selected(0xf000) {
+            0xf000
+        } else {
+            0x1_0000
+        };
+        (first, end - u32::from(first))
+    }
+
+    pub(crate) fn plain_byte(&mut self, address: u16) -> &mut u8 {
+        &mut self.main_ram[usize::from(address)]
+    }
+
+    /// Whether this cycle of the main CPU accesses a port whose state only that
+    /// CPU, the next scanline and the frame end see. The other devices need not
+    /// catch up with it.
+    pub(crate) fn is_private_port(&self, cycle: BusCycle) -> bool {
+        match cycle {
+            BusCycle::IoRead(port) => {
+                matches!(
+                    port as u8,
+                    0x31 | 0x32 | 0x5c | 0x70 | 0x71 | 0xe2 | 0xe3 | 0xe8..=0xef
+                )
+            }
+            BusCycle::IoWrite { port, value } => match port as u8 {
+                // The bit that masks the sound IRQ is the interrupt controller's.
+                0x32 => (value & 0x80 != 0) == self.irq.sound_masked(),
+                0x31
+                | 0x34
+                | 0x35
+                | 0x52..=0x5f
+                | 0x70
+                | 0x71
+                | 0x78
+                | 0xe2
+                | 0xe3
+                | 0xe8..=0xef => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether reading this main-CPU port has no side effect and returns the
+    /// same value until the next deadline.
+    pub(crate) fn is_stable_status(&self, port: u16) -> bool {
+        is_status_port(port) && (!matches!(port as u8, 0x44 | 0x46) || self.opna.status_is_stable())
     }
 
     pub(crate) fn read_sub(&self, address: u16) -> u8 {
@@ -703,9 +814,7 @@ impl<M: Media> Bus<M> {
 
     pub(crate) fn handle_idle_drives(&mut self, at: GuestTick) {
         for unit in 0..2 {
-            if self.drive_busy(unit) {
-                self.disk_activity[usize::from(unit)] = Some(at);
-            } else {
+            if !self.drive_busy(unit) {
                 self.media.drive_idle(unit, at.value());
             }
         }
@@ -756,8 +865,8 @@ impl<M: Media> Bus<M> {
 
     /// Brings the devices from their own tick up to the CPUs' tick `until`.
     ///
-    /// `step_start` is where the CPUs' last step began. Drive activity is
-    /// stamped there, as it was when the devices followed every bus cycle.
+    /// `step_start` is where the CPUs' last step began. A pending disk change
+    /// takes effect there, as it did when the devices followed every bus cycle.
     pub(crate) fn catch_up(
         &mut self,
         until: GuestTick,
@@ -772,56 +881,152 @@ impl<M: Media> Bus<M> {
     }
 
     /// Deadlines computed from the devices' own tick. They stay valid until
-    /// the devices advance or a port access changes their state.
-    pub(crate) fn deadlines(&self) -> Deadlines {
+    /// the devices advance or a port access changes their state. With
+    /// `fdc_apart`, the caller advances the FDC with the sub CPU.
+    pub(crate) fn deadlines(&self, fdc_apart: bool) -> Deadlines {
         let after = |ticks: Option<u64>| {
             ticks
                 .and_then(|ticks| self.tick.checked_advance(ticks))
                 .unwrap_or(GuestTick::new(u64::MAX))
         };
-        let track_drives = self.drive_timing_visible();
+        let track_drives = self.media.needs_idle_notification();
         Deadlines {
             track_drives,
-            boundary: after(Some(self.device_delta(track_drives))),
-            sound_flags: after(self.opna.ticks_until_flag_change()),
+            boundary: after(Some(self.device_delta(track_drives, fdc_apart))),
+            input_change: after(self.opna.ticks_until_flag_change()).min(after(
+                self.rtc.as_ref().and_then(Rtc::ticks_until_data_out_change),
+            )),
         }
     }
 
-    fn drive_timing_visible(&self) -> bool {
-        self.drive_busy(0) || self.drive_busy(1) || self.media.needs_idle_notification()
+    /// The deadlines after a catch-up that neither reached `previous`'s
+    /// `input_change` nor accessed the sound chip or the calendar, so time has
+    /// not moved it. Computing it takes a wide division.
+    pub(crate) fn next_boundary(&self, previous: Deadlines, fdc_apart: bool) -> Deadlines {
+        debug_assert!(previous.input_change <= self.deadlines(fdc_apart).input_change);
+        let track_drives = self.media.needs_idle_notification();
+        Deadlines {
+            track_drives,
+            boundary: self
+                .tick
+                .checked_advance(self.device_delta(track_drives, fdc_apart))
+                .unwrap_or(GuestTick::new(u64::MAX)),
+            input_change: previous.input_change,
+        }
+    }
+
+    /// Whether this cycle accesses the PIO between the CPUs. Only such cycles
+    /// see or change its state, which does not depend on time.
+    pub(crate) fn is_pio(&self, cycle: BusCycle) -> bool {
+        matches!(cycle, BusCycle::IoRead(port) | BusCycle::IoWrite { port, .. } if port as u8 >= 0xfc)
+            && self.disk_route == DiskRoute::SubCpu
+    }
+
+    /// The main CPU's port FEh, which only accesses to the PIO change.
+    pub(crate) fn main_pio_status(&self) -> Option<u8> {
+        (self.disk_route == DiskRoute::SubCpu).then(|| self.pio.status(Side::Main))
+    }
+
+    /// Counts an odd number of the main CPU's reads of `main_pio_status`.
+    pub(crate) fn flip_main_poll_boundary(&mut self) {
+        let next = !self.pio.at_poll_boundary(Side::Main);
+        self.pio.set_poll_boundary(Side::Main, next);
+    }
+
+    /// The disk CPU's port FEh, which only accesses to the PIO change.
+    pub(crate) fn sub_pio_status(&self) -> u8 {
+        self.pio.status(Side::Sub)
+    }
+
+    pub(crate) fn sub_poll_boundary(&self) -> bool {
+        self.pio.at_poll_boundary(Side::Sub)
+    }
+
+    pub(crate) fn set_sub_poll_boundary(&mut self, next: bool) {
+        self.pio.set_poll_boundary(Side::Sub, next);
     }
 
     fn next_device_delta(&self) -> u64 {
-        self.device_delta(self.dma_next.is_some() && self.drive_timing_visible())
+        self.device_delta(self.media.needs_idle_notification(), false)
     }
 
-    fn device_delta(&self, track_drives: bool) -> u64 {
-        // Keep individual DMA boundaries when drive timestamps are observable.
+    /// The FDC's next event.
+    pub(crate) fn fdc_event_at(&self) -> GuestTick {
+        self.tick
+            .checked_advance(self.fdc_delta())
+            .unwrap_or(GuestTick::new(u64::MAX))
+    }
+
+    /// Advances the FDC alone, not past its next event. Only the sub CPU's
+    /// ports and interrupt observe it, unless a disk change is pending.
+    pub(crate) fn run_fdc_to(&mut self, at: GuestTick) -> Result<(), ClockOverflow> {
+        debug_assert!(at <= self.fdc_event_at());
+        let ticks = at
+            .value()
+            .saturating_sub(self.tick.value() + self.fdc_lead.0);
+        self.fdc_lead.0 += ticks;
+        self.advance_fdc(ticks, at)
+    }
+
+    fn advance_fdc(&mut self, ticks: u64, at: GuestTick) -> Result<(), ClockOverflow> {
+        if ticks == 0 {
+            return Ok(());
+        }
+        // A busy drive stays so until a port access or the end of this step.
+        for unit in 0..2 {
+            if self.drive_busy(unit) {
+                self.disk_activity[usize::from(unit)] = Some(at);
+            }
+        }
+        self.fdc
+            .advance(self.sub_clock.advance(ticks).ok_or(ClockOverflow)?);
+        Ok(())
+    }
+
+    fn fdc_delta(&self) -> u64 {
+        self.fdc
+            .cycles_until_event()
+            .and_then(|cycles| cycles.checked_mul(2))
+            .map_or(u64::MAX, |cycles| {
+                cycles.saturating_sub(self.sub_clock.remainder()).max(1) + self.fdc_lead.0
+            })
+    }
+
+    /// Until when the sub CPU's surroundings change only by the CPUs' own port
+    /// accesses, and no frame ends.
+    pub(crate) fn sub_quiet_until(&self) -> GuestTick {
+        self.tick
+            .checked_advance(self.fdc_delta().min(self.crtc.min_ticks_until_frame()))
+            .unwrap_or(self.tick)
+    }
+
+    fn device_delta(&self, track_drives: bool, fdc_apart: bool) -> u64 {
+        // Keep individual DMA boundaries while a disk change waits for a step.
         let dma = match self.dma_next {
             Some(deadline) if track_drives => {
                 deadline.value().saturating_sub(self.tick.value()).max(1)
             }
             _ => u64::MAX,
         };
-        let fdc = self
-            .fdc
-            .cycles_until_event()
-            .and_then(|cycles| cycles.checked_mul(2))
-            .map_or(u64::MAX, |cycles| {
-                cycles.saturating_sub(self.sub_clock.remainder()).max(1)
-            });
-        let periodic = (GUEST_HZ - self.clock_600.remainder()).div_ceil(600);
+        // This runs at every synchronization, and 32-bit hosts divide `u64`
+        // slowly. The remainder is below GUEST_HZ, which fits in `u32`.
+        const { assert!(GUEST_HZ <= u32::MAX as u64) };
+        let periodic = ((GUEST_HZ - self.clock_600.remainder()) as u32).div_ceil(600);
         self.crtc
             .ticks_until_scanline()
             .min(dma)
-            .min(fdc)
-            .min(periodic)
+            .min(if fdc_apart && !track_drives {
+                u64::MAX
+            } else {
+                self.fdc_delta()
+            })
+            .min(u64::from(periodic))
     }
 
     pub(crate) fn advance_to_boundary(
         &mut self,
         step: u64,
-        activity_at: GuestTick,
+        idle_at: GuestTick,
         emit: &mut impl FnMut(PcmSample),
     ) -> Result<(), ClockOverflow> {
         debug_assert!(step > 0 && step <= self.next_device_delta());
@@ -843,9 +1048,10 @@ impl<M: Media> Bus<M> {
         if self.clock_600.advance(step).ok_or(ClockOverflow)? != 0 {
             self.irq.request(Source::PeriodicClock);
         }
-        self.fdc
-            .advance(self.sub_clock.advance(step).ok_or(ClockOverflow)?);
-        self.handle_idle_drives(activity_at);
+        let lead = self.fdc_lead.0.min(step);
+        self.fdc_lead.0 -= lead;
+        self.advance_fdc(step - lead, tick)?;
+        self.handle_idle_drives(idle_at);
         self.tick = tick;
         // The scanline sees all earlier bytes, but a transfer on the
         // scanline tick itself still follows the CRTC event.
@@ -873,6 +1079,8 @@ impl<M: Media> Bus<M> {
             let mut output = std::mem::take(&mut self.output);
             output.finish(self);
             self.output = output;
+            // The output now holds the rows it shows.
+            self.video.clear_changes();
         }
         if retrace {
             // VRTC is gated by the interrupt controller, separately from CRTC status.
@@ -921,7 +1129,26 @@ impl<M: Media> Bus<M> {
         self.dma_next.is_some()
     }
 
-    fn flush_text_dma(&mut self, through: GuestTick) {
+    /// The first address and the length of the RAM that the text DMA in progress
+    /// may still read, or an empty block.
+    pub(crate) fn text_dma_block(&self) -> (u16, u32) {
+        self.dma
+            .text_block()
+            .filter(|_| self.dma_next.is_some())
+            .map_or((0, 0), |(first, length)| (first, length as u32))
+    }
+
+    /// Whether the text DMA in progress may read what a main-CPU write to
+    /// `address` changes.
+    pub(crate) fn text_dma_reads(&self, address: u16) -> bool {
+        let (first, length) = self.text_dma_block();
+        let address = self.ram_address(address) as u16;
+        u32::from(address.wrapping_sub(first)) < length
+    }
+
+    /// Fetches the text bytes due by `through`, which may be ahead of the
+    /// other devices. Nothing else reads them before the next scanline.
+    pub(crate) fn flush_text_dma(&mut self, through: GuestTick) {
         while let Some(at) = self.dma_next
             && at <= through
         {
@@ -1011,13 +1238,25 @@ impl<M: Media> Bus<M> {
     }
 }
 
+/// Main-CPU ports that only report keys, the calendar, sound flags or the
+/// CRTC. Port 40h changes at a scanline or with the calendar's output.
+pub(crate) fn is_status_port(port: u16) -> bool {
+    matches!(port as u8, 0..=0x0e | 0x40 | 0x44 | 0x46 | 0x51)
+}
+
+/// Main-CPU ports of the sound chip and the calendar, which can move
+/// `Deadlines::input_change`.
+pub(crate) fn moves_input_change(port: u16) -> bool {
+    matches!(port as u8, 0x10 | 0x40 | 0x44..=0x47)
+}
+
 fn pio_port(port: u8) -> Port {
     [Port::A, Port::B, Port::C, Port::Control][usize::from(port & 3)]
 }
 
 fn beep_at(control: u8, tick: GuestTick) -> i16 {
-    let square = (u128::from(tick.value()) * 4800 / u128::from(GUEST_HZ)) & 1;
     (if control & 0x20 != 0 {
+        let square = (u128::from(tick.value()) * 4800 / u128::from(GUEST_HZ)) & 1;
         if square == 0 { 1024 } else { -1024 }
     } else {
         0

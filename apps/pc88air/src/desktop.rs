@@ -213,6 +213,7 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
     let volume = options.volume.or(saved.volume).unwrap_or(Volume::DEFAULT);
     let resume = saved.resume.unwrap_or(true);
     let crt_filter = saved.crt_filter.unwrap_or(false);
+    let fit_scaling = saved.fit_scaling.unwrap_or(false);
     let restore = launch.disks.iter().all(Option::is_none)
         && options.explicit == BootPatch::default()
         && options.config == Default::default();
@@ -308,6 +309,8 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
             key_config,
             crt_filter,
             crt_chosen: writable.then_some(settings::save_crt_filter),
+            fit_scaling,
+            scaling_chosen: writable.then_some(settings::save_scaling),
             ..WindowOptions::default()
         },
         move |_frame| {

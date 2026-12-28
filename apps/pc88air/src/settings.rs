@@ -95,6 +95,8 @@ pub struct Loaded {
     pub resume: Option<bool>,
     /// The CRT filter switch from the control panel.
     pub crt_filter: Option<bool>,
+    /// Whether the picture fills the window instead of a whole multiple.
+    pub fit_scaling: Option<bool>,
     pub warnings: Vec<String>,
 }
 
@@ -142,6 +144,14 @@ fn apply(loaded: &mut Loaded, key: &str, value: &str) -> bool {
         "crt_filter" => on_off(value)
             .map(|enabled| loaded.crt_filter = Some(enabled))
             .is_some(),
+        "scaling" => {
+            loaded.fit_scaling = match value {
+                "integer" => Some(false),
+                "fit" => Some(true),
+                _ => return false,
+            };
+            true
+        }
         "rom_directory" if !value.is_empty() => {
             loaded.rom_directory = Some(value.into());
             true
@@ -294,6 +304,10 @@ fn update(path: &Path, change: impl FnOnce(&mut Loaded)) -> io::Result<()> {
             text.push_str(&format!("{key} = {value}\n"));
         }
     }
+    if let Some(fit) = saved.fit_scaling {
+        let value = if fit { "fit" } else { "integer" };
+        text.push_str(&format!("scaling = {value}\n"));
+    }
     fs::write(&temporary, text)?;
     fs::rename(&temporary, path)
 }
@@ -334,6 +348,16 @@ pub fn save_resume(enabled: bool) -> Result<(), String> {
 pub fn save_crt_filter(enabled: bool) -> Result<(), String> {
     let path = path().ok_or("no settings location")?;
     update(&path, |saved| saved.crt_filter = Some(enabled))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Saves the scaling choice.
+///
+/// # Errors
+/// Reports a missing settings location or a failed write.
+pub fn save_scaling(fit: bool) -> Result<(), String> {
+    let path = path().ok_or("no settings location")?;
+    update(&path, |saved| saved.fit_scaling = Some(fit))
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -385,6 +409,7 @@ mod tests {
                 volume,
                 resume: None,
                 crt_filter: None,
+                fit_scaling: None,
                 warnings: vec![]
             }
         );
@@ -396,6 +421,14 @@ mod tests {
         assert_eq!(loaded.boot, patch(None, None, Some(BootSource::Rom)));
         assert_eq!(loaded.volume, None);
         assert_eq!(loaded.warnings.len(), 3);
+    }
+
+    #[test]
+    fn scaling_accepts_only_its_two_names() {
+        assert_eq!(parse("scaling = integer").fit_scaling, Some(false));
+        assert_eq!(parse("scaling = fit").fit_scaling, Some(true));
+        let unknown = parse("scaling = 1.5");
+        assert_eq!((unknown.fit_scaling, unknown.warnings.len()), (None, 1));
     }
 
     #[test]
@@ -435,7 +468,7 @@ mod tests {
         let path = directory.join(FILE_NAME);
         let roms = directory.join("roms");
         fs::create_dir_all(&directory).unwrap();
-        fs::write(&path, "resume = off\ncrt_filter = on\n").unwrap();
+        fs::write(&path, "resume = off\ncrt_filter = on\nscaling = fit\n").unwrap();
         save_choice_to(&path, patch(None, Some(CpuClock::Mhz8), None)).unwrap();
         save_rom_directory_to(&path, &roms).unwrap();
         save_volume_to(&path, Volume::new(40).unwrap()).unwrap();
@@ -452,6 +485,7 @@ mod tests {
                 volume: Volume::new(40),
                 resume: Some(false),
                 crt_filter: Some(true),
+                fit_scaling: Some(true),
                 warnings: vec![]
             }
         );

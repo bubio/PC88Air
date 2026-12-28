@@ -193,6 +193,15 @@ impl Crtc {
         self.line_ticks - self.ticks_in_scanline
     }
 
+    /// A lower bound of the time until the next frame, unless the geometry
+    /// changes first.
+    pub fn min_ticks_until_frame(&self) -> u64 {
+        let lines = self.geometry.total_scanlines();
+        let more = u64::from(lines.saturating_sub(1).saturating_sub(self.scanline));
+        // Each line takes the quotient or one tick more.
+        self.ticks_until_scanline() + more * (self.frame_ticks / u64::from(lines))
+    }
+
     pub const fn frame_ticks(&self) -> u64 {
         self.frame_ticks
     }
