@@ -20,10 +20,14 @@ use sdl3::messagebox::{
 };
 use sdl3::mouse::MouseButton;
 use sdl3::pixels::{Color, PixelFormat};
-use sdl3::render::{BlendMode, FRect, ScaleMode, Texture, WindowCanvas, create_renderer};
+use sdl3::render::{
+    BlendMode, FRect, ScaleMode, Texture, TextureCreator, WindowCanvas, create_renderer,
+};
 use sdl3::sys::render::SDL_RendererLogicalPresentation;
 
 use crate::audio::{AudioMetrics, AudioQueue};
+use sdl3::video::WindowContext;
+
 use crate::controls::Controls;
 use crate::crt::CrtFilter;
 use crate::gamepad::KeyConfig;
@@ -58,6 +62,10 @@ pub struct WindowOptions {
     pub crt_filter: bool,
     /// Called with each CRT filter choice in the control panel.
     pub crt_chosen: Option<fn(bool) -> Result<(), String>>,
+    /// Fill the window instead of stopping at a whole multiple.
+    pub fit_scaling: bool,
+    /// Called with each scaling choice in the control panel.
+    pub scaling_chosen: Option<fn(bool) -> Result<(), String>>,
 }
 
 impl Default for WindowOptions {
@@ -76,6 +84,8 @@ impl Default for WindowOptions {
             key_config: KeyConfig::default(),
             crt_filter: false,
             crt_chosen: None,
+            fit_scaling: false,
+            scaling_chosen: None,
         }
     }
 }
@@ -140,7 +150,7 @@ pub fn run_window_with_automation<S: RomStorage + MediaStorage + Send + 'static>
         builder.hidden();
     }
     let mut window = builder.build().map_err(|error| error.to_string())?;
-    // Integer scaling never shrinks below 1x, so a smaller window would crop.
+    // Neither scaling goes below 1x: integer scaling would crop there.
     window
         .set_minimum_size(WIDTH, WINDOW_HEIGHT)
         .map_err(|error| error.to_string())?;
@@ -158,15 +168,7 @@ pub fn run_window_with_automation<S: RomStorage + MediaStorage + Send + 'static>
     let _window_keys = WindowKeys::install(canvas.window());
     // The control panel is drawn translucent over the guest screen.
     canvas.set_blend_mode(BlendMode::Blend);
-    // Whole multiples with nearest sampling keep every guest pixel, and the
-    // CRT filter's one-row scanline gaps, the same size at any window size.
-    canvas
-        .set_logical_size(
-            WIDTH,
-            WINDOW_HEIGHT,
-            SDL_RendererLogicalPresentation::INTEGER_SCALE,
-        )
-        .map_err(|error| error.to_string())?;
+    set_presentation(&mut canvas, false)?;
     // Controllers are optional: the keyboard still works without them.
     let gamepads = sdl
         .gamepad()
@@ -229,6 +231,68 @@ pub fn run_window_with_automation<S: RomStorage + MediaStorage + Send + 'static>
     Ok(hosted)
 }
 
+/// Whole multiples with nearest sampling keep every guest pixel, and the CRT
+/// filter's one-row scanline gaps, the same size. `fit` fills the window instead.
+fn set_presentation(canvas: &mut WindowCanvas, fit: bool) -> Result<(), String> {
+    let mode = if fit {
+        SDL_RendererLogicalPresentation::LETTERBOX
+    } else {
+        SDL_RendererLogicalPresentation::INTEGER_SCALE
+    };
+    canvas
+        .set_logical_size(WIDTH, WINDOW_HEIGHT, mode)
+        .map_err(|error| error.to_string())
+}
+
+/// Creates the 1x picture that fractional scaling enlarges in one step, so
+/// that text drawn dot by dot scales like the guest screen.
+///
+/// Returns `None` if the renderer cannot; the picture is then drawn directly.
+fn composition<'a>(
+    canvas: &WindowCanvas,
+    creator: &'a TextureCreator<WindowContext>,
+) -> Option<Texture<'a>> {
+    let mut target = creator
+        .create_texture_target(PixelFormat::XRGB8888, WIDTH, WINDOW_HEIGHT)
+        .inspect_err(|error| eprintln!("PC88Air: smooth scaling unavailable: {error}"))
+        .ok()?;
+    target.set_blend_mode(BlendMode::None);
+    target.set_scale_mode(ScaleMode::Linear);
+    // These two treat PIXELART as nearest, which makes dots uneven.
+    if !matches!(canvas.renderer_name.as_str(), "direct3d" | "software") {
+        // SAFETY: the texture is alive. A refusal leaves linear sampling.
+        unsafe {
+            sdl3::sys::render::SDL_SetTextureScaleMode(
+                target.raw(),
+                sdl3::sys::surface::SDL_ScaleMode::PIXELART,
+            );
+        }
+    }
+    Some(target)
+}
+
+/// Draws the window's picture into `target` at 1x, then enlarges it.
+fn draw_composed(
+    canvas: &mut WindowCanvas,
+    target: &mut Texture<'_>,
+    draw: impl FnOnce(&mut WindowCanvas) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut drawn = Ok(());
+    canvas
+        .with_texture_canvas(target, |canvas| drawn = draw(canvas))
+        .map_err(|error| error.to_string())?;
+    drawn?;
+    canvas.set_draw_color(Color::RGB(0, 0, 0));
+    canvas.clear();
+    canvas
+        .copy(
+            target,
+            None,
+            FRect::new(0.0, 0.0, WIDTH as f32, WINDOW_HEIGHT as f32),
+        )
+        .map_err(|error| error.to_string())
+}
+
 /// Converts window coordinates to the letterboxed logical area.
 pub(crate) fn logical_position(canvas: &WindowCanvas, x: f32, y: f32) -> Option<(f32, f32)> {
     let (mut logical_x, mut logical_y) = (0.0, 0.0);
@@ -282,15 +346,10 @@ fn render_loop(
     // SDL reports each connected controller as added, including those
     // present at startup; a closed handle would stop its events.
     let mut open_pads: HashMap<u32, Gamepad> = HashMap::new();
-    let mut controls = Controls::new(
-        options.boot_chosen,
-        options.volume_chosen,
-        options.auto_resume,
-        options.resume_chosen,
-        options.secondary,
-        options.crt_filter,
-        options.crt_chosen,
-    );
+    let mut controls = Controls::new(&options);
+    let creator = canvas.texture_creator();
+    let mut fit = false;
+    let mut composed = None;
     let mut crt = CrtFilter::new(WIDTH as usize, HEIGHT as usize);
     let mut refilter = false;
     let mut dropped = Vec::new();
@@ -525,6 +584,12 @@ fn render_loop(
         if presented_status.as_ref() != Some(&status) {
             redraw = true;
         }
+        if fit != controls.fit_scaling {
+            fit = controls.fit_scaling;
+            set_presentation(canvas, fit)?;
+            composed = fit.then(|| composition(canvas, &creator)).flatten();
+            redraw = true;
+        }
         // Switching filters redraws the current frame from scratch. The
         // request waits for the next redraw slot, which may be a later pass.
         if std::mem::take(&mut controls.crt_changed) {
@@ -562,10 +627,17 @@ fn render_loop(
         }
         let frame_id = update.id;
         uploaded = Some(update);
-        draw_screen(canvas, texture, &status, controls.open)?;
-        controls.draw(canvas, runtime)?;
-        if notice_until.is_some() {
-            StatusBar::screenshot_notice(canvas)?;
+        let draw = |canvas: &mut WindowCanvas| {
+            draw_screen(canvas, texture, &status, controls.open)?;
+            controls.draw(canvas, runtime)?;
+            if notice_until.is_some() {
+                StatusBar::screenshot_notice(canvas)?;
+            }
+            Ok(())
+        };
+        match &mut composed {
+            Some(target) => draw_composed(canvas, target, draw)?,
+            None => draw(canvas)?,
         }
         let started = Instant::now();
         let success = canvas.present();

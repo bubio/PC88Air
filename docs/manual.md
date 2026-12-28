@@ -229,7 +229,7 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 - `N88.ROM` の代わりに[内蔵の起動ROM](#内蔵の起動rom)を使っているときの `Built-in boot ROM`。
 - 右端の `Ctrl+F11 Menu` ボタン。クリックすると操作パネルが開きます。
 
-ウィンドウの大きさは自由に変えられます。画面は整数倍（1倍、2倍、…）で拡大し、余った部分は黒で埋めます。1倍より小さくはできません。
+ウィンドウの大きさは自由に変えられます。画面は整数倍（1倍、2倍、…）で拡大し、余った部分は黒で埋めます。操作パネルのScalingをFitにすると、縦横比を保ったままウィンドウいっぱいまで拡大します。どちらも1倍より小さくはできません。
 
 ## 操作パネル
 
@@ -247,6 +247,7 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 | Extended RAM | 拡張RAMをNone／128 KB／1 MBで切り替える |
 | Volume | 音量を10%ずつ変える。すぐに反映される |
 | CRT Filter | ブラウン管風の表示（走査線のすき間、残光、四隅の減光）を切り替える。すぐに反映される。既定はOff。スクリーンショットとMCPの画面には掛からない |
+| Scaling | 画面の拡大方法を切り替える。すぐに反映される。Integer（既定）は整数倍だけで拡大する。Fitはウィンドウいっぱいまで拡大し、整数倍にならないときはドットの境目をなめらかにする。FitでCRT Filterを使うと、走査線に濃淡のむらが出ることがある。スクリーンショットとMCPの画面の大きさは変わらない |
 | Auto Resume | 終了時の自動保存と次回起動時の再開を切り替える。既定はOn |
 | Hot Reset | ウォームリセット（`Ctrl+Shift+R` と同じ）。メインRAM、VRAM、ADPCMのRAMの内容は消えない |
 | Cold Reset | 電源を入れ直す。RAMは電源投入時の状態に戻り、ROMも読み直す |
@@ -255,7 +256,7 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 | --- | --- |
 | `↑`、`↓`、`Tab` | 項目を選ぶ。押し続けると連続して動き、端まで行くと反対の端に移る |
 | `Enter` | 選んだ項目を実行する |
-| `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Auto Resumeの値を切り替える。Volumeでは音量を下げる・上げる |
+| `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Scaling、Auto Resumeの値を切り替える。Volumeでは音量を下げる・上げる |
 | `Esc` | パネルを閉じる |
 
 マウスで項目をクリックしても実行できます。Volumeでは、`Enter` とクリックで音量が10%上がり、100%の次は0%に戻ります。
@@ -327,7 +328,7 @@ start =
 
 ## 設定の保存
 
-操作パネルで変えたCPUクロック・BASICモード・起動元・拡張RAM・音量・CRT Filter・Auto Resumeと、設定画面または `-romdir` で指定したROMフォルダーを、次のファイルに保存します。
+操作パネルで変えたCPUクロック・BASICモード・起動元・拡張RAM・音量・CRT Filter・Scaling・Auto Resumeと、設定画面または `-romdir` で指定したROMフォルダーを、次のファイルに保存します。
 
 | OS | 場所 |
 | --- | --- |
@@ -343,6 +344,7 @@ rom_directory = C:\PC88\roms
 volume = 80
 resume = on
 crt_filter = off
+scaling = integer
 cpu_clock = 8mhz
 basic_mode = n88-v2
 boot_source = auto
@@ -353,6 +355,7 @@ boot_source = auto
 | `rom_directory` | ROMフォルダーの絶対パス |
 | `volume` | 音量。`0`〜`100` |
 | `resume` | 終了時の自動保存と起動時の再開。`on`（既定）または `off` |
+| `scaling` | 画面の拡大方法。`integer`（既定）または `fit` |
 | `cpu_clock` | `4mhz`、`8mhz` |
 | `ext_ram` | `none`、`128kb`（既定）、`1mb` |
 | `basic_mode` | `n-basic`、`n88-v1s`、`n88-v1h`、`n88-v2` |
