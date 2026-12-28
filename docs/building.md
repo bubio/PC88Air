@@ -21,11 +21,7 @@ git clone https://github.com/bubio/PC88Air.git
 cd PC88Air
 ```
 
-開発文書（`docs/dev/`）はサブモジュールです。ビルドには不要です。読む場合は次のようにします。
-
-```sh
-git submodule update --init
-```
+開発文書（`docs/dev/`）は非公開のサブモジュールです。ビルドには不要です。
 
 ## 手順の全体
 
@@ -94,7 +90,7 @@ cargo install cargo-about --version 0.9.3 --locked --features cli
 ./scripts/package-windows.ps1
 ```
 
-`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`crates/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして十数秒実行し、得たプロファイル（`target\pgo\<target>\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
+`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`crates/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして実行し、得たプロファイル（`target\pgo\<target>\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
 
 `package-windows.ps1` は `dist\pc88air-<version>-windows-<arch>.zip` を作ります。ZIPの中では、Linuxと同じく `pc88air-<version>-windows-<arch>` フォルダーにファイルをまとめます。出力フォルダーに決まったファイル以外があると失敗します。
 
@@ -169,7 +165,7 @@ scripts/package-linux.sh
 
 `test-linux.sh` はSDLのダミードライバーでテストするので、画面のない環境でも動きます。
 
-`build-linux.sh` は、SDLを共有ライブラリとして必要としないこと、`--sdl-smoke-test`、ヘッドレスMCPの起動を確認し、問題があれば出力を残さずに失敗します。
+`build-linux.sh` は、Windowsと同じ学習用の負荷でPGOを使ってビルドします（プロファイルは `target/pgo/<target>/pc88air.profdata`）。SDLを共有ライブラリとして必要としないこと、`--sdl-smoke-test`、ヘッドレスMCPの起動を確認し、問題があれば出力を残さずに失敗します。
 
 Ubuntu 22.04以降で動くように、実行ファイルがglibc 2.35（Ubuntu 22.04）以下を要求することも確認します。新しいディストリビューションでビルドすると、より新しいglibcを要求して失敗することがあります。配布する物はUbuntu 22.04（またはそれより古いglibcの環境）でビルドしてください。新しい環境向けのローカルなビルドでよければ、`PC88AIR_ALLOW_NEWER_GLIBC=1` で警告に下げられます。
 
@@ -177,7 +173,7 @@ Ubuntu 22.04以降で動くように、実行ファイルがglibc 2.35（Ubuntu 
 
 ### 32ビットARM（armhf）
 
-64ビットのLinuxでクロスビルドし、QEMUでテストします。arm64のUbuntuでは、上の開発用パッケージの代わりに `:armhf` を付けたものを入れます（x64のUbuntuでは、armhfのパッケージを配る `ports.ubuntu.com` をaptに加える必要があります）。
+64ビットのLinuxでクロスビルドし、テストとPGOの学習はQEMUで実行します。arm64のUbuntuでは、上の開発用パッケージの代わりに `:armhf` を付けたものを入れます（x64のUbuntuでは、armhfのパッケージを配る `ports.ubuntu.com` をaptに加える必要があります）。
 
 ```sh
 sudo dpkg --add-architecture armhf

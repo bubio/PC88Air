@@ -79,6 +79,7 @@ fn execute(
         | Tool::WatchList
         | Tool::WatchRemove
         | Tool::RunSequence
+        | Tool::MeasureSpeed
         | Tool::SaveState
         | Tool::LoadState => unreachable!("debugging::call runs {}", tool.name()),
         Tool::Status => status(session.observe_status().value, session.watches().len()).to_string(),

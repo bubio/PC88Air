@@ -80,6 +80,11 @@ impl ClockRatio {
             .checked_mul(self.numerator)
             .and_then(|value| value.checked_add(self.remainder))
         {
+            // Most batches are short, and 32-bit hosts divide `u64` slowly.
+            if let (Ok(dividend), Ok(divisor)) = (u32::try_from(dividend), u32::try_from(divisor)) {
+                self.remainder = u64::from(dividend % divisor);
+                return Some(u64::from(dividend / divisor));
+            }
             self.remainder = dividend % divisor;
             return Some(dividend / divisor);
         }
@@ -108,6 +113,18 @@ mod tests {
 
             assert_eq!(whole.advance(91_058), Some(sum));
             assert_eq!(whole.remainder(), split.remainder());
+        }
+    }
+
+    #[test]
+    fn conversion_is_exact_on_both_sides_of_the_32_bit_range() {
+        const LIMIT: u64 = 1 << 32;
+        for denominator in [3, LIMIT - 1, LIMIT, LIMIT + 1] {
+            for ticks in [LIMIT - 2, LIMIT - 1, LIMIT, LIMIT + 1] {
+                let mut ratio = ClockRatio::new(1, NonZeroU64::new(denominator).unwrap());
+                assert_eq!(ratio.advance(ticks), Some(ticks / denominator));
+                assert_eq!(ratio.remainder(), ticks % denominator);
+            }
         }
     }
 

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use super::{PCM_RATE_HZ, REFERENCE_HZ, SoundChip};
 
-const YM2203_SSG_CLOCK: u64 = 3_993_600;
+const YM2203_SSG_CLOCK: u32 = 3_993_600;
 const PCM_PHASE_UNIT: u64 = 1 << 16;
 
 static VOLUME: LazyLock<[i32; 16]> = LazyLock::new(|| levels(3.0));
@@ -41,6 +41,11 @@ impl Divider {
             return 0;
         }
         let elapsed = ticks - u64::from(self.remaining);
+        // 32-bit hosts divide `u64` slowly.
+        if let Ok(elapsed) = u32::try_from(elapsed) {
+            self.remaining = self.period - elapsed % self.period;
+            return 1 + u64::from(elapsed / self.period);
+        }
         let period = u64::from(self.period);
         self.remaining = self.period - (elapsed % period) as u32;
         1 + elapsed / period
@@ -131,9 +136,11 @@ impl Ssg {
         // Match X88000M's fixed-point SSG phase at the PCM boundary.
         let clock = match chip {
             SoundChip::Ym2203 => YM2203_SSG_CLOCK,
-            SoundChip::Ym2608 => REFERENCE_HZ,
+            SoundChip::Ym2608 => REFERENCE_HZ as u32,
         };
-        let step = clock / divider * PCM_PHASE_UNIT / PCM_RATE_HZ;
+        // `PCM_PHASE_UNIT / PCM_RATE_HZ` in lowest terms, so 32 bits suffice.
+        const { assert!(PCM_PHASE_UNIT * 375 == PCM_RATE_HZ * 512) };
+        let step = clock / divider as u32 * 512 / 375;
         let total = frames * u128::from(step) + u128::from(self.clock_remainder);
         let ticks = (total / u128::from(PCM_PHASE_UNIT)) as u64;
         self.clock_remainder = (total % u128::from(PCM_PHASE_UNIT)) as u64;
@@ -149,7 +156,12 @@ impl Ssg {
             }
         }
         // The nonzero 17-bit LFSR repeats after 2^17 - 1 steps.
-        for _ in 0..self.noise.advance(ticks) % 0x1ffff {
+        const NOISE_PERIOD: u64 = 0x1ffff;
+        let mut noise_steps = self.noise.advance(ticks);
+        if noise_steps >= NOISE_PERIOD {
+            noise_steps %= NOISE_PERIOD;
+        }
+        for _ in 0..noise_steps {
             let feedback = (self.noise_bits ^ (self.noise_bits >> 3)) & 1;
             self.noise_bits = (self.noise_bits >> 1) | (feedback << 16);
         }

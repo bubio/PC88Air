@@ -62,7 +62,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The development packages decide which drivers the static SDL has.
       - name: Install the build tools and the SDL build dependencies
         env:
@@ -112,7 +112,7 @@ jobs:
         run: scripts/build-linux.sh ${{ matrix.script_argument }}
       - name: Package
         run: scripts/package-linux.sh ${{ matrix.script_argument }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pc88air-linux-${{ matrix.arch }}
           path: dist/pc88air-*-linux-${{ matrix.arch }}.zip

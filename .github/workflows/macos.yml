@@ -50,7 +50,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Keeps the dependencies, including the SDL that sdl3-sys builds with
       # CMake, between runs. The key covers Cargo.lock, the toolchain and
       # .cargo/config.toml.
@@ -74,7 +74,7 @@ jobs:
       - name: Restore cargo-about
         if: matrix.arch == 'intel'
         id: about-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cargo-about
           key: cargo-about-0.9.3-x86_64-apple-darwin-${{ hashFiles('rust-toolchain.toml') }}
@@ -88,7 +88,7 @@ jobs:
         run: scripts/build-macos.sh
       - name: Package
         run: scripts/package-macos.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pc88air-macos-${{ matrix.arch }}
           path: dist/pc88air-*-macos-${{ matrix.arch }}.zip

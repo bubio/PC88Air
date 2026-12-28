@@ -407,8 +407,9 @@ PC88AirはMCP（Model Context Protocol）サーバーとして動き、AIエー�
 | `disk_images` | D88に収められたイメージの一覧 |
 | `set_write_protect` | 書き込み保護を切り替える |
 | `set_volume` | 音量を0〜100で設定する（ローカルHTTPのみ） |
+| `measure_speed` | 指定したフレーム数を実行し、このパソコンでの速さを測る |
 
-Bubilator88のMCPツールのうち、上記の操作に対応しています。`set_volume` はPC88Air独自のツールです。ファイルは絶対パスで指定します。
+Bubilator88のMCPツールのうち、上記の操作に対応しています。`set_volume` と `measure_speed` はPC88Air独自のツールです。ファイルは絶対パスで指定します。
 
 ### ヘッドレス（stdio）
 

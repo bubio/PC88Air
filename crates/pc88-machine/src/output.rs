@@ -147,8 +147,16 @@ impl<M: Media> Machine<M> {
     }
 }
 
+/// A text row as one scanline latched it. Lines share it while it is the same,
+/// so that comparing them with the previous frame needs only the pointers.
+#[derive(bincode::Encode, bincode::Decode, Debug, PartialEq, Eq)]
+struct Cells {
+    text: [u8; 80],
+    attributes: [u8; 80],
+}
+
 /// Scanline state latched before composition. The font ROM is fixed for this output's lifetime.
-#[derive(bincode::Encode, bincode::Decode, Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(bincode::Encode, bincode::Decode, Debug, Clone, PartialEq, Eq)]
 struct LineInput {
     palette: [u32; 8],
     background: u32,
@@ -162,8 +170,7 @@ struct LineInput {
     first: bool,
     last: bool,
     text_len: usize,
-    text: [u8; 80],
-    attributes: [u8; 80],
+    cells: Arc<Cells>,
 }
 
 #[derive(bincode::Encode, bincode::Decode, Debug)]
@@ -171,6 +178,65 @@ struct CachedLine {
     since: GuestTick,
     input: LineInput,
     planes: [[u8; WIDTH / 8]; 3],
+}
+
+impl LineInput {
+    /// Whether both lines, given the same graphics, draw the same pixels.
+    fn draws_same(&self, other: &Self) -> bool {
+        // Only the lines and the cursor at a cell's edges depend on these.
+        let edges =
+            |first: bool, last: bool| (if first { 4 } else { 0 }) | if last { 8 } else { 0 };
+        let changed = edges(self.first != other.first, self.last != other.last);
+        let drawn = &self.cells.attributes[..self.text_len];
+        let cursor = self.last != other.last && self.cursor_column.is_some();
+        !cursor
+            && drawn.iter().all(|attribute| attribute & changed == 0)
+            && *self
+                == Self {
+                    first: self.first,
+                    last: self.last,
+                    ..other.clone()
+                }
+    }
+}
+
+impl CachedLine {
+    fn shows(&self, planes: [&[u8; WIDTH / 8]; 3]) -> bool {
+        self.planes.iter().zip(planes).all(|(old, new)| old == new)
+    }
+}
+
+/// The colors of every two neighboring pixels, to look up a color line in half
+/// the steps.
+struct PixelPairs {
+    palette: [u32; 8],
+    colors: [[u32; 2]; 64],
+}
+
+impl PixelPairs {
+    fn new(palette: [u32; 8]) -> Self {
+        Self {
+            palette,
+            colors: std::array::from_fn(|pair| [palette[pair & 7], palette[pair >> 3]]),
+        }
+    }
+
+    fn set_palette(&mut self, palette: [u32; 8]) {
+        if self.palette != palette {
+            *self = Self::new(palette);
+        }
+    }
+
+    /// `raster` holds one pixel's plane bits in each byte.
+    fn draw(&self, raster: &[u64; WIDTH / 8], pixels: &mut [u32; WIDTH]) {
+        for (cell, &source) in pixels.as_chunks_mut::<8>().0.iter_mut().zip(raster) {
+            let [low, high] = [source as u32, (source >> 32) as u32];
+            let sources = [low, low >> 16, high, high >> 16];
+            for (pair, source) in cell.as_chunks_mut::<2>().0.iter_mut().zip(sources) {
+                *pair = self.colors[((source | source >> 5) & 63) as usize];
+            }
+        }
+    }
 }
 
 #[derive(bincode::Encode, bincode::Decode, Debug)]
@@ -251,8 +317,26 @@ impl VideoOutput {
         } else {
             0
         };
-        let mut text = [0; 80];
-        text[..text_len].copy_from_slice(&text_row[..text_len]);
+        let mut cells = Cells {
+            text: [0; 80],
+            attributes: if text_visible {
+                self.attributes
+            } else {
+                [0xe0; 80]
+            },
+        };
+        cells.text[..text_len].copy_from_slice(&text_row[..text_len]);
+        if self.lines.is_empty() {
+            self.lines.resize_with(HEIGHT, || None);
+            self.pending.resize(HEIGHT, None);
+        }
+        let above = y.checked_sub(scale).and_then(|y| self.pending[y].as_ref());
+        let shown = self.lines[y].as_ref().map(|line| &line.input);
+        let cells = [above, shown]
+            .into_iter()
+            .flatten()
+            .find(|input| *input.cells == cells)
+            .map_or_else(|| Arc::new(cells), |input| input.cells.clone());
         let input = LineInput {
             palette,
             background,
@@ -268,23 +352,15 @@ impl VideoOutput {
             first: cell_line == 0,
             last: cell_line + 1 == span,
             text_len,
-            text,
-            attributes: if text_visible {
-                self.attributes
-            } else {
-                [0xe0; 80]
-            },
+            cells,
         };
-        if self.lines.is_empty() {
-            self.lines.resize_with(HEIGHT, || None);
-            self.pending.resize(HEIGHT, None);
-        }
         self.pending[y] = Some(input);
     }
 
     // Like Bubilator88Core, sample GVRAM at frame start. Reading it during
     // scanout can capture a sprite between its erase and redraw operations.
     fn compose<M: Media>(&mut self, bus: &Bus<M>) {
+        let mut pairs = PixelPairs::new([0; 8]);
         self.drawing.resize(WIDTH * HEIGHT, 0);
         let scale = if bus.profile.monitor == Monitor::Khz15 {
             2
@@ -293,7 +369,7 @@ impl VideoOutput {
         };
         for y in (0..self.pending.len()).step_by(scale) {
             if let Some(input) = self.pending[y].take() {
-                self.render_line(bus, y, scale, input);
+                self.render_line(bus, y, scale, input, &mut pairs);
             } else {
                 self.drawing[y * WIDTH..(y + scale) * WIDTH].fill(0);
                 self.lines[y] = None;
@@ -301,7 +377,14 @@ impl VideoOutput {
         }
     }
 
-    fn render_line<M: Media>(&mut self, bus: &Bus<M>, y: usize, scale: usize, input: LineInput) {
+    fn render_line<M: Media>(
+        &mut self,
+        bus: &Bus<M>,
+        y: usize,
+        scale: usize,
+        input: LineInput,
+        pairs: &mut PixelPairs,
+    ) {
         let LineInput {
             mode,
             palette,
@@ -315,8 +398,9 @@ impl VideoOutput {
             first,
             last,
             text_len,
-            ..
+            ref cells,
         } = input;
+        let Cells { text, attributes } = &**cells;
         let mono = matches!(mode, Some(RasterMode::Mono200 { .. } | RasterMode::Mono400));
         let source_line = if mode == Some(RasterMode::Mono400) {
             y
@@ -325,10 +409,12 @@ impl VideoOutput {
         };
         let planes = mode
             .and_then(|_| bus.video.plane_row(source_line % 200))
-            .unwrap_or([[0; WIDTH / 8]; 3]);
+            .unwrap_or([&[0; WIDTH / 8]; 3]);
+        // The cached line had the same input, so it showed this row as well.
+        let source_changed = bus.video.row_changed(source_line % 200);
         if let Some(previous) = &self.lines[y]
             && previous.input == input
-            && previous.planes == planes
+            && (!source_changed || previous.shows(planes))
         {
             if self.drawing_tick.is_some_and(|tick| tick >= previous.since) {
                 return;
@@ -336,22 +422,36 @@ impl VideoOutput {
         } else {
             self.lines[y] = Some(CachedLine {
                 since: bus.tick,
-                input,
-                planes,
+                input: input.clone(),
+                planes: planes.map(|plane| *plane),
             });
+        }
+        // 200-line graphics and blank text rows repeat each line.
+        if y % 2 == 1
+            && let Some(above) = &self.lines[y - 1]
+            && above.input.draws_same(&input)
+            && above.shows(planes)
+        {
+            self.drawing
+                .copy_within((y - 1) * WIDTH..y * WIDTH, y * WIDTH);
+            return;
         }
         let font = bus.font();
         let pixels = &mut self.drawing.as_chunks_mut::<WIDTH>().0[y];
-        let mut raster = [0; WIDTH];
+        let mut raster = [0; WIDTH / 8];
         let graphics =
-            mode.is_some_and(|mode| bus.video.raster_into(source_line, mode, &mut raster));
+            mode.is_some_and(|mode| bus.video.raster_cells(source_line, mode, &mut raster));
         if !graphics || mono {
             pixels.fill(background);
+        } else {
+            // Color graphics overwrite every pixel.
+            pairs.set_palette(palette);
+            pairs.draw(&raster, pixels);
         }
         let cells = pixels.as_chunks_mut::<8>().0.iter_mut();
-        for (column, (cell, source)) in cells.zip(raster.as_chunks::<8>().0).enumerate() {
+        for (column, (cell, source)) in cells.zip(raster).enumerate() {
             let x = if wide { column & !1 } else { column };
-            let attr = input.attributes[x];
+            let attr = attributes[x];
             let cursor_here = cursor_column.is_some_and(|cx| usize::from(cx) == x);
             let block_cursor = cursor_here && block_cursor_mode;
             let reverse = (attr & 1 != 0) ^ reverse_display ^ block_cursor;
@@ -360,24 +460,17 @@ impl VideoOutput {
             } else {
                 7
             }];
-            if graphics {
-                // Color graphics overwrite every pixel.
-                if mono {
-                    for (pixel, &value) in cell.iter_mut().zip(source) {
-                        if (value != 0) ^ reverse {
-                            *pixel = ink;
-                        }
-                    }
-                } else {
-                    for (pixel, &value) in cell.iter_mut().zip(source) {
-                        *pixel = palette[usize::from(value & 7)];
+            if graphics && mono {
+                for (pixel, value) in cell.iter_mut().zip(source.to_le_bytes()) {
+                    if (value != 0) ^ reverse {
+                        *pixel = ink;
                     }
                 }
             }
             if x >= text_len {
                 continue;
             }
-            let code = input.text[x];
+            let code = text[x];
             let mut bits = if font_row >= 8 || attr & 2 != 0 {
                 0
             } else if attr & 0x10 != 0 {
@@ -519,4 +612,42 @@ fn semigraphics(code: u8, row: usize) -> u8 {
         0
     };
     left | right
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_repeats_unless_the_edge_of_its_cells_is_drawn() {
+        let line = |attribute, cursor_column, first, last| LineInput {
+            palette: [0; 8],
+            background: 0,
+            mode: None,
+            wide: false,
+            color_text: true,
+            reverse_display: false,
+            block_cursor_mode: false,
+            cursor_column,
+            font_row: 0,
+            first,
+            last,
+            text_len: 80,
+            cells: Arc::new(Cells {
+                text: [0; 80],
+                attributes: [attribute; 80],
+            }),
+        };
+        let repeats = |attribute, cursor, [first, last]: [bool; 2]| {
+            line(attribute, cursor, first, last).draws_same(&line(attribute, cursor, false, false))
+        };
+        const UPPER: [bool; 2] = [true, false];
+        const LOWER: [bool; 2] = [false, true];
+
+        assert!(repeats(0xe0, None, UPPER) && repeats(0xe0, None, LOWER));
+        assert!(!repeats(0xe4, None, UPPER) && repeats(0xe4, None, LOWER));
+        assert!(repeats(0xe8, None, UPPER) && !repeats(0xe8, None, LOWER));
+        assert!(repeats(0xe0, Some(3), UPPER) && !repeats(0xe0, Some(3), LOWER));
+        assert!(!line(0xe0, None, false, false).draws_same(&line(0xe1, None, false, false)));
+    }
 }

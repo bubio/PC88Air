@@ -41,7 +41,7 @@ jobs:
       matrix:
         arch: [x64, x86]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Keeps the dependencies, including the SDL that sdl3-sys builds with
       # CMake, between runs. The key covers Cargo.lock, the toolchain and
       # .cargo/config.toml.
@@ -79,7 +79,7 @@ jobs:
         run: |
           $archive = ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }} | Select-Object -Last 1
           "archive=$($archive.FullName)" >> $env:GITHUB_OUTPUT
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pc88air-windows-${{ matrix.arch }}
           path: ${{ steps.package.outputs.archive }}
@@ -95,7 +95,7 @@ jobs:
       matrix:
         arch: [x64, x86]
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: pc88air-windows-${{ matrix.arch }}
       - name: Verify the ZIP and headless MCP
