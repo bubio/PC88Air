@@ -102,6 +102,8 @@ impl<S: RomStorage + MediaStorage> RuntimeAutomation<S> for DesktopAutomation {
     }
 
     fn restart(&mut self) -> Result<(), String> {
+        // A listener that starts while closing stops at once.
+        debug_assert!(!self.control.is_closing());
         if std::mem::take(&mut self.restore_listening) {
             self.bind()
                 .map_err(|error| format!("Cannot restart local MCP: {error}"))?;
