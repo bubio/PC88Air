@@ -52,12 +52,28 @@ impl Divider {
     }
 }
 
-#[derive(bincode::Encode, bincode::Decode, Debug, Default)]
+#[derive(bincode::Encode, bincode::Decode, Debug)]
 struct Channel {
     tone: Divider,
     high: bool,
     volume: u8,
     use_envelope: bool,
+}
+
+impl Default for Channel {
+    fn default() -> Self {
+        Self {
+            // Match the cleared period registers: a tone enabled before the
+            // first period write stays silent.
+            tone: Divider {
+                period: 0,
+                remaining: 1,
+            },
+            high: false,
+            volume: 0,
+            use_envelope: false,
+        }
+    }
 }
 
 #[derive(bincode::Encode, bincode::Decode, Debug)]

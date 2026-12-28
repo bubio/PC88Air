@@ -44,21 +44,27 @@ fn ssg_dac_mixer_volume_and_timestamps_are_independent_of_fm() {
 }
 
 #[test]
-fn ssg_reset_mixer_gates_the_first_volume_write() {
-    for (sound_chip, expected) in [
-        (SoundChip::Ym2203, [8000, 0, 8000, 0, 8000, 8000]),
-        (SoundChip::Ym2608, [8000, 0, 8000, 0, 0, 8000]),
-    ] {
+fn ssg_reset_registers_keep_the_first_volume_write_silent() {
+    // The reset mixer enables every tone, and a zero period holds it low.
+    // Seena raises the volume like this long before it writes a period.
+    for sound_chip in [SoundChip::Ym2203, SoundChip::Ym2608] {
         for scale in [1, 2] {
-            let ratio = ClockRatio::new(1, NonZeroU64::new(scale).unwrap());
-            let mut opna = Opna::with_chip(ratio, sound_chip);
-            opna.select_address(Bank::Main, 7);
-            assert_eq!(opna.read_data(Bank::Main), 0);
+            for mixer in [None, Some(0x3e)] {
+                let ratio = ClockRatio::new(1, NonZeroU64::new(scale).unwrap());
+                let mut opna = Opna::with_chip(ratio, sound_chip);
+                for address in [0, 1, 7] {
+                    opna.select_address(Bank::Main, address);
+                    assert_eq!(opna.read_data(Bank::Main), 0);
+                }
 
-            write(&mut opna, Bank::Main, 8, 15);
-            let pcm = render(&mut opna, 500 * scale);
-            let actual: Vec<_> = pcm.iter().map(|s| (s.left, s.right)).collect();
-            assert_eq!(actual, expected.map(|s| (s, s)), "{sound_chip:?} {scale}");
+                if let Some(mixer) = mixer {
+                    write(&mut opna, Bank::Main, 7, mixer);
+                }
+                write(&mut opna, Bank::Main, 8, 15);
+                let pcm = render(&mut opna, 500 * scale);
+                let actual: Vec<_> = pcm.iter().map(|s| (s.left, s.right)).collect();
+                assert_eq!(actual, [(0, 0); 6], "{sound_chip:?} {scale} {mixer:?}");
+            }
         }
     }
 }
