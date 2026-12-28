@@ -114,6 +114,7 @@ pub fn set_up_rom() -> Result<RomSetup, String> {
         .map_err(problem)?;
     let mut canvas = create_renderer(window, None).map_err(problem)?;
     let _window_keys = WindowKeys::install(canvas.window());
+    WindowKeys::repeat_cursor_keys(true);
     canvas
         .set_logical_size(
             WIDTH as u32,
@@ -142,9 +143,9 @@ pub fn set_up_rom() -> Result<RomSetup, String> {
                 _ if setup.folder.is_some() => None,
                 Event::KeyDown {
                     scancode: Some(code),
-                    repeat: false,
+                    repeat,
                     ..
-                } => setup.key(code),
+                } if !repeat || moves_cursor(code) => setup.key(code),
                 Event::MouseMotion { x, y, .. } => {
                     if let Some(index) = hit(&canvas, x, y) {
                         setup.cursor = index;
@@ -174,6 +175,11 @@ pub fn set_up_rom() -> Result<RomSetup, String> {
             }
         }
     }
+}
+
+/// Holding a key repeats only cursor movement, never a choice.
+fn moves_cursor(code: Scancode) -> bool {
+    matches!(code, Scancode::Up | Scancode::Down | Scancode::Tab)
 }
 
 impl Setup {
@@ -376,6 +382,13 @@ mod tests {
         setup.key(Scancode::Up);
         assert_eq!(setup.key(Scancode::Return), Some(Action::Quit));
         assert_eq!(setup.key(Scancode::Escape), Some(Action::Quit));
+    }
+
+    #[test]
+    fn only_cursor_movement_repeats_while_a_key_is_held() {
+        assert!(moves_cursor(Scancode::Down));
+        assert!(!moves_cursor(Scancode::Return));
+        assert!(!moves_cursor(Scancode::Escape));
     }
 
     #[test]

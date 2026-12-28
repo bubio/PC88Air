@@ -370,6 +370,18 @@ impl Controls {
         self.change(runtime, failure.drive, failure.disk, true, failure.after);
     }
 
+    /// Whether holding `code` keeps acting. Only cursor movement does, so a held
+    /// key never repeats an action or a setting change.
+    pub(crate) fn repeats(&self, code: Scancode) -> bool {
+        match code {
+            Scancode::Up | Scancode::Down | Scancode::Tab => true,
+            Scancode::Left | Scancode::Right => {
+                matches!(self.selection, Some(Selection::Image(..)))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn key(&mut self, code: Scancode, window: &Window, runtime: &Runtime) {
         if let Some(Selection::Image(drive, path, images, index)) = &mut self.selection {
             match code {
@@ -1117,5 +1129,20 @@ mod drop_tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_cursor_movement_repeats_while_a_key_is_held() {
+        let mut controls = Controls::default();
+        assert!(controls.repeats(Scancode::Up));
+        assert!(controls.repeats(Scancode::Down));
+        assert!(controls.repeats(Scancode::Tab));
+        assert!(!controls.repeats(Scancode::Return));
+        assert!(!controls.repeats(Scancode::Escape));
+
+        controls.cursor = CPU_CLOCK;
+        assert!(!controls.repeats(Scancode::Right));
+        controls.selection = Some(Selection::Image(Drive::One, PathBuf::new(), Vec::new(), 0));
+        assert!(controls.repeats(Scancode::Right));
     }
 }
