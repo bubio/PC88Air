@@ -62,6 +62,42 @@ pub enum RasterMode {
     Mono400,
 }
 
+/// Which blocks of the planes changed since the last frame was drawn. It only
+/// saves comparisons, so a restored state counts everything as changed.
+#[derive(Debug)]
+struct Changes([bool; PLANE_SIZE / Self::BLOCK]);
+
+impl Changes {
+    const BLOCK: usize = 128;
+
+    const fn everywhere() -> Self {
+        Self([true; PLANE_SIZE / Self::BLOCK])
+    }
+
+    fn mark(&mut self, offset: usize) {
+        self.0[offset / Self::BLOCK] = true;
+    }
+}
+
+impl bincode::Encode for Changes {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        _: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        Ok(())
+    }
+}
+
+impl<Context> bincode::Decode<Context> for Changes {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        _: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        Ok(Self::everywhere())
+    }
+}
+
+bincode::impl_borrow_decode!(Changes);
+
 /// All three memory planes and their register-visible ALU state.
 #[derive(bincode::Encode, bincode::Decode, Debug)]
 pub struct Video {
@@ -69,6 +105,7 @@ pub struct Video {
     latch: [u8; 3],
     palette: [Rgb; 8],
     background: Rgb,
+    changes: Changes,
 }
 
 impl Default for Video {
@@ -78,6 +115,7 @@ impl Default for Video {
             latch: [0; 3],
             palette: std::array::from_fn(|index| Rgb::digital(index as u8)),
             background: Rgb::default(),
+            changes: Changes::everywhere(),
         }
     }
 }
@@ -85,6 +123,20 @@ impl Default for Video {
 impl Video {
     pub fn preserve_planes_from(&mut self, previous: &mut Self) {
         std::mem::swap(&mut self.planes, &mut previous.planes);
+        self.changes = Changes::everywhere();
+        previous.changes = Changes::everywhere();
+    }
+
+    /// Starts over with no row changed.
+    pub fn clear_changes(&mut self) {
+        self.changes = Changes([false; _]);
+    }
+
+    /// Whether a byte near this 80-byte row changed since `clear_changes`.
+    pub fn row_changed(&self, row: usize) -> bool {
+        let start = row * BYTES_PER_LINE;
+        let end = start + BYTES_PER_LINE - 1;
+        self.changes.0[start / Changes::BLOCK] || self.changes.0[end / Changes::BLOCK]
     }
 
     pub fn read_plane(&self, plane: Plane, offset: usize) -> Option<u8> {
@@ -96,6 +148,7 @@ impl Video {
             return false;
         };
         *dest = value;
+        self.changes.mark(offset);
         true
     }
 
@@ -134,6 +187,7 @@ impl Video {
         if offset >= PLANE_SIZE {
             return false;
         }
+        self.changes.mark(offset);
         match control2 & 0x30 {
             0x00 => {
                 for (index, plane) in self.planes.iter_mut().enumerate() {
@@ -200,6 +254,24 @@ impl Video {
     /// Writes each pixel's plane bits for this guest scanline into `pixels`.
     /// Returns false, leaving `pixels` untouched, past the mode's last line.
     pub fn raster_into(&self, line: usize, mode: RasterMode, pixels: &mut [u8; WIDTH]) -> bool {
+        let mut cells = [0; BYTES_PER_LINE];
+        if !self.raster_cells(line, mode, &mut cells) {
+            return false;
+        }
+        for (pixels, word) in pixels.as_chunks_mut::<8>().0.iter_mut().zip(cells) {
+            *pixels = word.to_le_bytes();
+        }
+        true
+    }
+
+    /// Like `raster_into`, with eight pixels in each word, the first in its
+    /// lowest byte. Expects `cells` to be zero.
+    pub fn raster_cells(
+        &self,
+        line: usize,
+        mode: RasterMode,
+        cells: &mut [u64; BYTES_PER_LINE],
+    ) -> bool {
         let (source_line, plane_mask) = match mode {
             RasterMode::Color200 { plane_mask } | RasterMode::Mono200 { plane_mask }
                 if line < 200 =>
@@ -210,7 +282,6 @@ impl Video {
             _ => return false,
         };
         let start = source_line * BYTES_PER_LINE;
-        let mut expanded = [0; BYTES_PER_LINE];
         for (index, plane) in self.planes.iter().enumerate() {
             if plane_mask & (1 << index) == 0 {
                 continue;
@@ -221,26 +292,20 @@ impl Video {
                 0
             };
             // Each byte of the word holds one pixel's plane bits.
-            for (pixels, &byte) in expanded
-                .iter_mut()
-                .zip(&plane[start..start + BYTES_PER_LINE])
-            {
+            for (pixels, &byte) in cells.iter_mut().zip(&plane[start..start + BYTES_PER_LINE]) {
                 *pixels |= EXPANDED_BYTES[usize::from(byte)] << shift;
             }
-        }
-        for (pixels, word) in pixels.as_chunks_mut::<8>().0.iter_mut().zip(expanded) {
-            *pixels = word.to_le_bytes();
         }
         true
     }
 
     /// Packed source bytes for comparing a scanline before expanding it.
-    pub fn plane_row(&self, row: usize) -> Option<[[u8; BYTES_PER_LINE]; 3]> {
+    pub fn plane_row(&self, row: usize) -> Option<[&[u8; BYTES_PER_LINE]; 3]> {
         if row >= 200 {
             return None;
         }
         Some(std::array::from_fn(|i| {
-            self.planes[i].as_chunks::<BYTES_PER_LINE>().0[row]
+            &self.planes[i].as_chunks::<BYTES_PER_LINE>().0[row]
         }))
     }
 }

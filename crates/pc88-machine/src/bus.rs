@@ -427,6 +427,64 @@ impl<M: Media> Bus<M> {
         self.main_ram[self.ram_address(address)] == value
     }
 
+    /// The first address and the length of the main RAM that the main CPU
+    /// accesses without decoding: nothing hides it, and `ram_read_wait` is its
+    /// WAIT. It changes only at this CPU's own ports.
+    pub(crate) fn plain_ram(&self) -> (u16, u32) {
+        if !self.stable_ram_wait() {
+            return (0, 0);
+        }
+        let first = if self.port31 & 6 == 0 {
+            0x8400 // after the text window
+        } else if self.port31 & 2 == 0 || self.ext_ram.as_ref().is_some_and(ExtRam::is_mapped) {
+            0x8000
+        } else {
+            0
+        };
+        let end = if self.graphics_selected() {
+            0xc000
+        } else if self.text_selected(0xf000) {
+            0xf000
+        } else {
+            0x1_0000
+        };
+        (first, end - u32::from(first))
+    }
+
+    pub(crate) fn plain_byte(&mut self, address: u16) -> &mut u8 {
+        &mut self.main_ram[usize::from(address)]
+    }
+
+    /// Whether this cycle of the main CPU accesses a port whose state only that
+    /// CPU, the next scanline and the frame end see. The other devices need not
+    /// catch up with it.
+    pub(crate) fn is_private_port(&self, cycle: BusCycle) -> bool {
+        match cycle {
+            BusCycle::IoRead(port) => {
+                matches!(
+                    port as u8,
+                    0x31 | 0x32 | 0x5c | 0x70 | 0x71 | 0xe2 | 0xe3 | 0xe8..=0xef
+                )
+            }
+            BusCycle::IoWrite { port, value } => match port as u8 {
+                // The bit that masks the sound IRQ is the interrupt controller's.
+                0x32 => (value & 0x80 != 0) == self.irq.sound_masked(),
+                0x31
+                | 0x34
+                | 0x35
+                | 0x52..=0x5f
+                | 0x70
+                | 0x71
+                | 0x78
+                | 0xe2
+                | 0xe3
+                | 0xe8..=0xef => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Whether reading this main-CPU port has no side effect and returns the
     /// same value until the next deadline.
     pub(crate) fn is_stable_status(&self, port: u16) -> bool {
@@ -813,6 +871,22 @@ impl<M: Media> Bus<M> {
         }
     }
 
+    /// The deadlines after a catch-up that neither reached `previous`'s
+    /// `input_change` nor accessed the sound chip or the calendar, so time has
+    /// not moved it. Computing it takes a wide division.
+    pub(crate) fn next_boundary(&self, previous: Deadlines) -> Deadlines {
+        debug_assert!(previous.input_change <= self.deadlines().input_change);
+        let track_drives = self.media.needs_idle_notification();
+        Deadlines {
+            track_drives,
+            boundary: self
+                .tick
+                .checked_advance(self.device_delta(track_drives))
+                .unwrap_or(GuestTick::new(u64::MAX)),
+            input_change: previous.input_change,
+        }
+    }
+
     /// The disk CPU's port FEh, if only the main CPU's own accesses to the PIO
     /// can change it.
     pub(crate) fn sub_pio_status(&self) -> u8 {
@@ -831,6 +905,23 @@ impl<M: Media> Bus<M> {
         self.device_delta(self.media.needs_idle_notification())
     }
 
+    fn fdc_delta(&self) -> u64 {
+        self.fdc
+            .cycles_until_event()
+            .and_then(|cycles| cycles.checked_mul(2))
+            .map_or(u64::MAX, |cycles| {
+                cycles.saturating_sub(self.sub_clock.remainder()).max(1)
+            })
+    }
+
+    /// Until when the sub CPU's surroundings change only by the CPUs' own port
+    /// accesses, and no frame ends.
+    pub(crate) fn sub_quiet_until(&self) -> GuestTick {
+        self.tick
+            .checked_advance(self.fdc_delta().min(self.crtc.min_ticks_until_frame()))
+            .unwrap_or(self.tick)
+    }
+
     fn device_delta(&self, track_drives: bool) -> u64 {
         // Keep individual DMA boundaries while a disk change waits for a step.
         let dma = match self.dma_next {
@@ -839,13 +930,6 @@ impl<M: Media> Bus<M> {
             }
             _ => u64::MAX,
         };
-        let fdc = self
-            .fdc
-            .cycles_until_event()
-            .and_then(|cycles| cycles.checked_mul(2))
-            .map_or(u64::MAX, |cycles| {
-                cycles.saturating_sub(self.sub_clock.remainder()).max(1)
-            });
         // This runs at every synchronization, and 32-bit hosts divide `u64`
         // slowly. The remainder is below GUEST_HZ, which fits in `u32`.
         const { assert!(GUEST_HZ <= u32::MAX as u64) };
@@ -853,7 +937,7 @@ impl<M: Media> Bus<M> {
         self.crtc
             .ticks_until_scanline()
             .min(dma)
-            .min(fdc)
+            .min(self.fdc_delta())
             .min(u64::from(periodic))
     }
 
@@ -918,6 +1002,8 @@ impl<M: Media> Bus<M> {
             let mut output = std::mem::take(&mut self.output);
             output.finish(self);
             self.output = output;
+            // The output now holds the rows it shows.
+            self.video.clear_changes();
         }
         if retrace {
             // VRTC is gated by the interrupt controller, separately from CRTC status.
@@ -964,6 +1050,23 @@ impl<M: Media> Bus<M> {
 
     pub(crate) fn text_dma_active(&self) -> bool {
         self.dma_next.is_some()
+    }
+
+    /// The first address and the length of the RAM that the text DMA in progress
+    /// may still read, or an empty block.
+    pub(crate) fn text_dma_block(&self) -> (u16, u32) {
+        self.dma
+            .text_block()
+            .filter(|_| self.dma_next.is_some())
+            .map_or((0, 0), |(first, length)| (first, length as u32))
+    }
+
+    /// Whether the text DMA in progress may read what a main-CPU write to
+    /// `address` changes.
+    pub(crate) fn text_dma_reads(&self, address: u16) -> bool {
+        let (first, length) = self.text_dma_block();
+        let address = self.ram_address(address) as u16;
+        u32::from(address.wrapping_sub(first)) < length
     }
 
     /// Fetches the text bytes due by `through`, which may be ahead of the
@@ -1064,13 +1167,19 @@ pub(crate) fn is_status_port(port: u16) -> bool {
     matches!(port as u8, 0..=0x0e | 0x40 | 0x44 | 0x46 | 0x51)
 }
 
+/// Main-CPU ports of the sound chip and the calendar, which can move
+/// `Deadlines::input_change`.
+pub(crate) fn moves_input_change(port: u16) -> bool {
+    matches!(port as u8, 0x10 | 0x40 | 0x44..=0x47)
+}
+
 fn pio_port(port: u8) -> Port {
     [Port::A, Port::B, Port::C, Port::Control][usize::from(port & 3)]
 }
 
 fn beep_at(control: u8, tick: GuestTick) -> i16 {
-    let square = (u128::from(tick.value()) * 4800 / u128::from(GUEST_HZ)) & 1;
     (if control & 0x20 != 0 {
+        let square = (u128::from(tick.value()) * 4800 / u128::from(GUEST_HZ)) & 1;
         if square == 0 { 1024 } else { -1024 }
     } else {
         0

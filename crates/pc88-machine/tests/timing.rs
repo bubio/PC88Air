@@ -786,6 +786,156 @@ fn a_pending_disk_change_sees_the_same_steps_as_without_run_ahead() {
     }
 }
 
+/// While it polls the PIO, the sub CPU runs ahead to the end of the frame, or
+/// to the next FDC event. The main CPU can end the frame earlier.
+#[test]
+fn a_polling_sub_cpu_stops_with_shortened_frames_and_wakes_at_fdc_interrupts() {
+    // IN A,(FEh) / AND 1 / ADD A,B / LD B,A / JR
+    const POLL: &[u8] = &[
+        0x3e, 0x92, 0xd3, 0xff, 0xdb, 0xfe, 0xe6, 0x01, 0x80, 0x47, 0x18, 0xf8,
+    ];
+    // Seek a track / IN A,(FEh) / EI / HALT / INC D / sense the interrupt / JR,
+    // with a DJNZ after each access to the FDC
+    const SEEK: &[u8] = &[
+        0x3e, 0x92, 0xd3, 0xff, 0x3e, 0x0f, 0xd3, 0xfb, 0x06, 0x20, 0x10, 0xfe, 0x3e, 0x00, 0xd3,
+        0xfb, 0x06, 0x20, 0x10, 0xfe, 0x3e, 0x01, 0xd3, 0xfb, 0x06, 0x20, 0x10, 0xfe, 0xdb, 0xfe,
+        0xfb, 0x76, 0x14, 0x3e, 0x08, 0xd3, 0xfb, 0x06, 0x20, 0x10, 0xfe, 0xdb, 0xfb, 0x06, 0x20,
+        0x10, 0xfe, 0xdb, 0xfb, 0x06, 0x20, 0x10, 0xfe, 0x18, 0xcd,
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for (sub, delay) in [POLL, SEEK]
+            .into_iter()
+            .flat_map(|sub| [0x08, 0x14].map(|delay| (sub, delay)))
+        {
+            let mut program = vec![0x3e, 0x9b, 0xd3, 0xff];
+            for geometry in [
+                [0xce, 0x98, 0x6f, 0x58, 0x13],
+                [0xce, 0x80, 0x60, 0x18, 0x13],
+            ] {
+                // LD BC / DEC BC / LD A,B / OR C / JR NZ
+                program.extend([0x01, 0x34, delay, 0x0b, 0x78, 0xb1, 0x20, 0xfb]);
+                program.extend([0xaf, 0xd3, 0x51]);
+                for value in geometry {
+                    program.extend([0x3e, value, 0xd3, 0x50]);
+                }
+            }
+            program.extend([0xc3, 0x04, 0x00]);
+            let frames = |run_ahead: bool| {
+                let mut machine = new(&program, sub, clock);
+                // A watch keeps the CPUs from running ahead.
+                let watch = WriteWatch {
+                    space: WatchSpace::Region(MemoryRegion::GvramRed),
+                    start: 0,
+                    length: 1,
+                };
+                let watches = if run_ahead { &[][..] } else { &[watch] };
+                let mut frames = Vec::new();
+                while machine.tick().value() < 1_500_000 {
+                    let hit = machine.run_frames_watched(1, watches, |_| {}).unwrap();
+                    assert!(hit.is_none());
+                    let sub = machine.sub_cpu().unwrap();
+                    frames.push((machine.tick(), sub.registers, sub.t_states()));
+                }
+                frames
+            };
+            let expected = frames(false);
+            let mut lengths = expected
+                .windows(2)
+                .map(|frames| frames[1].0.value() - frames[0].0.value());
+            assert!(lengths.any(|ticks| ticks < 100_000), "{clock:?} {delay}");
+            let woken = expected.iter().any(|frame| frame.1.de >> 8 != 0);
+            assert_eq!(woken, sub == SEEK, "{clock:?} {delay}");
+            assert!(frames(true) == expected, "{clock:?} {delay} {sub:02X?}");
+        }
+    }
+}
+
+/// Ports that only the main CPU and the display see do not synchronize the
+/// devices, and text DMA holds up only writes to its own block.
+#[test]
+fn private_ports_and_writes_beside_text_dma_match_single_steps() {
+    const STEPS: [&[u8]; 29] = [
+        &[0xd3, 0x5c],             // select a graphics plane
+        &[0xd3, 0x5e],             //
+        &[0xd3, 0x5f],             // or main RAM
+        &[0xd3, 0x54],             // palette
+        &[0xd3, 0x57],             //
+        &[0xd3, 0x52],             // background
+        &[0xd3, 0x53],             // layers
+        &[0xd3, 0x34],             // ALU
+        &[0xd3, 0x35],             //
+        &[0x3e, 0x40, 0xd3, 0x32], // ALU access
+        &[0x3e, 0x80, 0xd3, 0x32], // sound IRQ masked
+        &[0x3e, 0x20, 0xd3, 0x32], // sound IRQ on, analog palette
+        &[0x3e, 0x10, 0xd3, 0x32], // text RAM hidden
+        &[0x3e, 0x08, 0xd3, 0x31], // graphics on
+        &[0x3e, 0x18, 0xd3, 0x31], // in color
+        &[0xd3, 0x70],             // text window
+        &[0xd3, 0x78],             //
+        &[0x32, 0x20, 0x80],       //
+        &[0x3a, 0x20, 0x80],       //
+        &[0xd3, 0xe8],             // kanji ROM
+        &[0xdb, 0xe9],             //
+        &[0xd3, 0x44],             // sound chip
+        &[0x32, 0x40, 0xc1],       // graphics or main RAM
+        &[0x3a, 0x40, 0xc1],       //
+        &[0x32, 0x80, 0xf0],       // in the DMA block
+        &[0x32, 0x00, 0xf8],       // after it
+        &[0x32, 0x00, 0x90],       // main RAM, which text DMA can read as well
+        &[0x32, 0x80, 0x90],       //
+        &[0xed, 0x5f],             // LD A,R
+    ];
+    // Text DMA of 250 bytes, display, timer A.
+    let ports = |text| {
+        [
+            (0x64, 0),
+            (0x64, text),
+            (0x65, 0xf9),
+            (0x65, 0x80),
+            (0x68, 4),
+            (0x51, 0x20),
+            (0x31, 0x18),
+            (0xe4, 7),
+            (0x44, 0x24),
+            (0x45, 0xf0),
+            (0x44, 0x27),
+            (0x45, 0x15),
+        ]
+    };
+    let mut random = 0x88_u32;
+    for (clock, basic) in [
+        (CpuClock::Mhz4, BasicMode::V2),
+        (CpuClock::Mhz8, BasicMode::V2),
+        (CpuClock::Mhz8, BasicMode::V1Soft),
+    ] {
+        for round in 0..16 {
+            let text = [0xf0, 0x90][round % 2];
+            // Interrupts: count in B.
+            let mut program = assemble(&[
+                (0x00, &[0x31, 0xe0, 0x90, 0xed, 0x56, 0xfb, 0x18, 0x40]),
+                (
+                    0x38,
+                    &[0xf5, 0x04, 0x3e, 0x07, 0xd3, 0xe4, 0xf1, 0xfb, 0xc9],
+                ),
+                (0x48, &[]),
+            ]);
+            for _ in 0..40 {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                program.extend_from_slice(STEPS[(random >> 16) as usize % STEPS.len()]);
+            }
+            program.extend([0xc3, 0x48, 0x00]);
+            assert_matches_single_steps(
+                &program,
+                &[],
+                clock,
+                basic,
+                &ports(text),
+                &[144_134, 200_000, 432_500],
+            );
+        }
+    }
+}
+
 /// Lays code out at fixed addresses, as the interrupt handler needs.
 fn assemble(parts: &[(usize, &[u8])]) -> Vec<u8> {
     let mut code = Vec::new();

@@ -405,6 +405,19 @@ impl Z80 {
                     }
                     false
                 }
+                // `WaitingLoop` does not foresee the other flags JP can test.
+                0xc3 | 0xc2 | 0xca | 0xd2 | 0xda => {
+                    let target = u16::from_le_bytes([read(next), read(next.wrapping_add(1))]);
+                    next = next.wrapping_add(2);
+                    step(t + 4);
+                    step(t + 7);
+                    cycles = 10;
+                    if op == 0xc3 || state.condition(y) {
+                        next = target;
+                    }
+                    state.wz = target;
+                    false
+                }
                 _ => break,
             };
             state.flags_written = flags;
@@ -480,8 +493,8 @@ impl<const POLLS: bool> WaitingLoop<POLLS> {
     }
 
     /// Called after a backward jump. Skips the passes that end by `limit` and
-    /// before the counter reaches zero. The conditions of JR test only Z and
-    /// C: DEC keeps C, and leaves Z clear until then.
+    /// before the counter reaches zero. The jumps test only Z and C: DEC keeps
+    /// C, and leaves Z clear until then.
     fn skip(&mut self, state: &mut State, t: &mut u64, limit: u64, poll: &mut PolledPort) {
         let now = Pass {
             state: state.without_refresh(),

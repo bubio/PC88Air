@@ -158,6 +158,13 @@ impl Dma {
         (self.mode & TEXT_ENABLE != 0 && count != 0).then_some(usize::from(count) + 1)
     }
 
+    /// The first address and the length of the block that text DMA reads,
+    /// which wraps around FFFFh.
+    pub fn text_block(&self) -> Option<(u16, usize)> {
+        let length = self.text_transfer_len()?;
+        Some((self.channels[TEXT_CHANNEL].address, length))
+    }
+
     fn register(port: u8) -> Option<(usize, bool)> {
         (0x60..=0x67)
             .contains(&port)

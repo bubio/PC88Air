@@ -73,13 +73,15 @@ impl Timer {
             return false;
         }
         let total = u128::from(self.elapsed) + u128::from(cycles);
-        let period = u128::from(period);
-        let overflowed = total >= period;
-        if self.flag_enabled && unmasked && overflowed {
+        if total < u128::from(period) {
+            self.elapsed = total as u64;
+            return false;
+        }
+        if self.flag_enabled && unmasked {
             self.flag = true;
         }
-        self.elapsed = (total % period) as u64;
-        overflowed
+        self.elapsed = (total % u128::from(period)) as u64;
+        true
     }
 }
 
@@ -364,9 +366,11 @@ impl Opna {
             elapsed += step;
             if sample_due {
                 // Invert the clock ratio to find the first guest tick that reaches this sample.
-                let guest_offset = (u128::from(elapsed) * u128::from(ratio.denominator().get())
-                    - u128::from(ratio.remainder()))
-                .div_ceil(u128::from(ratio.numerator())) as u64;
+                let guest_offset = div_ceil(
+                    u128::from(elapsed) * u128::from(ratio.denominator().get())
+                        - u128::from(ratio.remainder()),
+                    u128::from(ratio.numerator()),
+                ) as u64;
                 let [left, right] = self.fm.sample(self.chip, self.pcm_phase);
                 let ssg = self.ssg.sample();
                 let [rhythm_left, rhythm_right] = self.rhythm.sample();
@@ -413,8 +417,9 @@ impl Opna {
     }
 
     fn advance_toward_sample(&mut self, cycles: u64) -> (u64, bool) {
-        let until_sample = (REFERENCE_HZ - self.pcm_phase).div_ceil(PCM_RATE_HZ);
-        let step = cycles.min(until_sample);
+        const { assert!(REFERENCE_HZ <= u32::MAX as u64) };
+        let until_sample = ((REFERENCE_HZ - self.pcm_phase) as u32).div_ceil(PCM_RATE_HZ as u32);
+        let step = cycles.min(u64::from(until_sample));
         self.advance_device(step);
         self.pcm_phase += step * PCM_RATE_HZ;
         let sample_due = self.pcm_phase >= REFERENCE_HZ;
@@ -513,6 +518,14 @@ impl Opna {
             (true, false) => Some(IrqEdge::Cleared),
             _ => None,
         }
+    }
+}
+
+/// Divides in 32 bits if it can, since 32-bit hosts divide wider values slowly.
+fn div_ceil(dividend: u128, divisor: u128) -> u128 {
+    match (u32::try_from(dividend), u32::try_from(divisor)) {
+        (Ok(dividend), Ok(divisor)) => dividend.div_ceil(divisor).into(),
+        _ => dividend.div_ceil(divisor),
     }
 }
 

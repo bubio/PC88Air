@@ -7,7 +7,7 @@ use pc88_opna::ClockOverflow;
 use pc88_z80::bus::{BusCycle, BusError, BusRequest, BusResponse, CycleSink, LoopPoint, LoopSkip};
 use pc88_z80::{PolledPort, Z80};
 
-use crate::bus::{Bus, is_status_port};
+use crate::bus::{Bus, is_status_port, moves_input_change};
 use crate::{GuestTick, Machine, PcmSample};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,15 +99,28 @@ impl Slot {
         })
     }
 
+    /// Whether the main CPU's pending cycle can move `Deadlines::input_change`.
+    fn moves_input_change(self) -> bool {
+        matches!(
+            self.pending.map(BusRequest::cycle),
+            Some(BusCycle::IoRead(port) | BusCycle::IoWrite { port, .. })
+                if moves_input_change(port)
+        )
+    }
+
     /// The sub CPU reads PIO port C, which has no effect on the peer.
     fn polls_pio(self) -> bool {
         matches!(self.pending.map(BusRequest::cycle), Some(BusCycle::IoRead(port)) if port as u8 == SUB_PIO_STATUS)
     }
 
-    /// When the main CPU, if it is about to, accesses the PIO.
-    fn pio_access_at(self, origin: GuestTick, ratio: u64) -> Result<Option<GuestTick>, RunError> {
+    /// When the main CPU, if it is about to, accesses the PIO or programs the
+    /// CRTC, which can end the frame earlier.
+    fn disturbs_sub_at(self, origin: GuestTick, ratio: u64) -> Result<Option<GuestTick>, RunError> {
         match self.pending.map(BusRequest::cycle) {
             Some(BusCycle::IoRead(port) | BusCycle::IoWrite { port, .. }) if port as u8 >= 0xfc => {
+                self.due_at(origin, ratio).map(Some)
+            }
+            Some(BusCycle::IoWrite { port, .. }) if port as u8 == CRTC_PARAMETER => {
                 self.due_at(origin, ratio).map(Some)
             }
             _ => Ok(None),
@@ -128,7 +141,7 @@ impl Slot {
 
     /// Commits this CPU's memory and internal cycles that complete before
     /// the window ends, without interleaving the other CPU. Stops at a cycle
-    /// that touches devices, other than a status read. The CPUs share no memory
+    /// that touches devices, unless `runs_port_ahead`. The CPUs share no memory
     /// and these cycles read only device state that changes at a deadline or at
     /// this CPU's own ports, so the commits match the interleaved order.
     /// `visited` records each considered completion time, where the interleaved
@@ -149,7 +162,7 @@ impl Slot {
     ) -> Result<(), RunError> {
         // The other CPU can stop at several ports before this one is due.
         // Only the interleaved loop can commit a pending device access.
-        if self.touches_devices() && !self.reads_status_ahead(side, bus, mode) {
+        if self.touches_devices() && !self.runs_port_ahead(side, bus, mode) {
             return Ok(());
         }
         self.run_cycles_ahead(cpu, bus, side, window, visited, idle, mode)
@@ -174,6 +187,7 @@ impl Slot {
         };
         let low_read_wait = bus.stable_ram_wait().then(|| bus.ram_read_wait());
         let mut ahead = InPlace {
+            plain: PlainRam::of(bus, side, visited),
             bus,
             side,
             window,
@@ -239,8 +253,8 @@ impl Slot {
                 continue;
             };
             if request.completes_at() >= window.end
-                || (self.touches_devices() && !self.reads_status_ahead(side, ahead.bus, mode))
-                || self.dma_write(side, ahead.bus)
+                || (self.touches_devices() && !self.runs_port_ahead(side, ahead.bus, mode))
+                || self.dma_write(side, ahead.bus, mode.track_drives)
                 || (mode.polls == Polls::Speculative
                     && matches!(request.cycle(), BusCycle::MemoryWrite { .. }))
             {
@@ -258,9 +272,9 @@ impl Slot {
         }
     }
 
-    /// A status read needs no synchronization while it is stable, except that
-    /// each port access can apply a pending media change.
-    fn reads_status_ahead<M: Media>(self, side: Cpu, bus: &Bus<M>, mode: Ahead) -> bool {
+    /// Reads of a stable status and accesses to private ports need no
+    /// synchronization, except that each can apply a pending media change.
+    fn runs_port_ahead<M: Media>(self, side: Cpu, bus: &Bus<M>, mode: Ahead) -> bool {
         if side == Cpu::Sub {
             return self.polls_pio()
                 && self
@@ -268,20 +282,21 @@ impl Slot {
                     .is_some_and(|request| mode.polls.allow(request.completes_at()));
         }
         !mode.track_drives
-            && matches!(
-                self.pending.map(BusRequest::cycle),
-                Some(BusCycle::IoRead(port)) if bus.is_stable_status(port)
-            )
+            && self
+                .pending
+                .is_some_and(|request| main_port_runs_ahead(bus, request.cycle()))
     }
 
     // A main-memory write may change a byte the CRTC is about to fetch.
     // Commit the preceding DMA reads first, including a tie with the write.
-    fn dma_write<M: Media>(self, side: Cpu, bus: &Bus<M>) -> bool {
+    // While a disk change is pending, each transfer is also a step of its own.
+    fn dma_write<M: Media>(self, side: Cpu, bus: &Bus<M>, track_drives: bool) -> bool {
         side == Cpu::Main
             && bus.text_dma_active()
             && matches!(
                 self.pending.map(BusRequest::cycle),
-                Some(BusCycle::MemoryWrite { .. })
+                Some(BusCycle::MemoryWrite { address, .. })
+                    if track_drives || bus.text_dma_reads(address)
             )
     }
 
@@ -343,6 +358,8 @@ impl Slot {
 /// Port C of the PIO, as the sub CPU sees it.
 const SUB_PIO_STATUS: u8 = 0xfe;
 
+const CRTC_PARAMETER: u8 = 0x50;
+
 /// How long after a PIO access of the main CPU a transfer is taken to go on,
 /// about 5 ms. It affects only the speed.
 const PIO_QUIET_TICKS: u64 = 40_000;
@@ -377,7 +394,8 @@ impl Polls {
 }
 
 /// The sub CPU as it was before it read the PIO ahead of the main CPU. If the
-/// main CPU then accesses the PIO before `until`, the sub CPU starts over.
+/// main CPU then disturbs it before `until`, the sub CPU starts over. Unlike
+/// other runs, this one passes the deadlines that the sub CPU cannot observe.
 struct Speculation {
     cpu: Z80,
     slot: Slot,
@@ -432,9 +450,60 @@ impl Window {
     }
 }
 
+/// Whether a port cycle of the main CPU can precede the devices' catch-up.
+fn main_port_runs_ahead<M: Media>(bus: &Bus<M>, cycle: BusCycle) -> bool {
+    matches!(cycle, BusCycle::IoRead(port) if bus.is_stable_status(port))
+        || bus.is_private_port(cycle)
+}
+
+/// `Bus::plain_ram` while one CPU runs ahead, empty if the cycles need more
+/// than the memory access itself.
+#[derive(Clone, Copy, Default)]
+struct PlainRam {
+    first: u16,
+    length: u32,
+    read_wait: u32,
+    write_wait: u32,
+    /// What text DMA may be about to read.
+    dma_first: u16,
+    dma_length: u32,
+}
+
+impl PlainRam {
+    fn of<M: Media>(bus: &Bus<M>, side: Cpu, visited: &Visited) -> Self {
+        if side == Cpu::Sub || visited.track_steps {
+            return Self::default();
+        }
+        debug_assert!(!bus.watches.armed(), "a watch stops the CPUs one by one");
+        let (first, length) = bus.plain_ram();
+        let (dma_first, dma_length) = bus.text_dma_block();
+        let wait = |cycle| bus.wait(cycle) as u32;
+        Self {
+            first,
+            length,
+            read_wait: wait(BusCycle::MemoryRead(first)),
+            write_wait: wait(BusCycle::MemoryWrite {
+                address: first,
+                value: 0,
+            }),
+            dma_first,
+            dma_length,
+        }
+    }
+
+    fn contains(self, address: u16) -> bool {
+        u32::from(address.wrapping_sub(self.first)) < self.length
+    }
+
+    fn races_dma(self, address: u16) -> bool {
+        u32::from(address.wrapping_sub(self.dma_first)) < self.dma_length
+    }
+}
+
 /// Performs an instruction's memory and internal cycles in place while its
 /// CPU runs ahead, with the WAIT and DMA bus hold of `Slot::defer`.
 struct InPlace<'a, M> {
+    plain: PlainRam,
     bus: &'a mut Bus<M>,
     side: Cpu,
     window: Window,
@@ -464,13 +533,60 @@ impl<M: Media> InPlace<'_, M> {
             self.idle.as_deref_mut(),
         );
         self.visited.observe(request.cycle(), response);
+        if matches!(request.cycle(), BusCycle::IoWrite { .. }) {
+            // The write may have mapped other memory.
+            self.plain = PlainRam::of(self.bus, self.side, self.visited);
+        }
         response
     }
-}
 
-impl<M: Media> CycleSink for InPlace<'_, M> {
+    /// The usual cases of `perform`: internal cycles, and ordinary RAM of the
+    /// main CPU. It leaves every other cycle to `perform_any`.
     #[inline]
-    fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+    fn perform_plain(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+        let cycle = request.cycle();
+        let first = request.completes_at();
+        let (address, write, wait) = match cycle {
+            BusCycle::OpcodeFetch(address) | BusCycle::MemoryRead(address) => {
+                (address, None, self.plain.read_wait)
+            }
+            BusCycle::MemoryWrite { address, value } if !self.plain.races_dma(address) => {
+                (address, Some(value), self.plain.write_wait)
+            }
+            BusCycle::Internal if first < self.window.end && !self.visited.track_steps => {
+                return Some((BusResponse::Written, first));
+            }
+            _ => return None,
+        };
+        let end = first + u64::from(wait);
+        if !self.plain.contains(address)
+            || first < self.window.bus_free
+            || end >= self.window.end
+            || self.visited.poll.is_some()
+        {
+            return None;
+        }
+        let watching = self
+            .idle
+            .as_deref_mut()
+            .filter(|idle| idle.watched.is_some());
+        if watching.is_some() && write.is_some() {
+            return None;
+        }
+        let byte = self.bus.plain_byte(address);
+        let response = if let Some(value) = write {
+            *byte = value;
+            BusResponse::Written
+        } else {
+            BusResponse::Read(*byte)
+        };
+        if let Some(idle) = watching {
+            idle.observe(cycle, response, false);
+        }
+        Some((response, end))
+    }
+
+    fn perform_any(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
         let cycle = request.cycle();
         // The interleaved loop steps at the request's completion, again after
         // WAIT extends it, and again after the DMA bus hold extends it.
@@ -510,7 +626,14 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
                 if (self.side == Cpu::Sub
                     && !(port as u8 == SUB_PIO_STATUS && self.mode.polls.allow(first)))
                     || (self.side == Cpu::Main
-                        && (self.mode.track_drives || !self.bus.is_stable_status(port))) =>
+                        && (self.mode.track_drives || !main_port_runs_ahead(self.bus, cycle))) =>
+            {
+                return None;
+            }
+            BusCycle::IoWrite { .. }
+                if self.side == Cpu::Sub
+                    || self.mode.track_drives
+                    || !self.bus.is_private_port(cycle) =>
             {
                 return None;
             }
@@ -518,7 +641,8 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
             BusCycle::OpcodeFetch(_)
             | BusCycle::MemoryRead(_)
             | BusCycle::MemoryWrite { .. }
-            | BusCycle::IoRead(_) => {
+            | BusCycle::IoRead(_)
+            | BusCycle::IoWrite { .. } => {
                 if self.side == Cpu::Main {
                     let waited = first.saturating_add(self.bus.wait(cycle));
                     end = waited.max(self.window.bus_free);
@@ -535,11 +659,19 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
                     }
                 }
             }
-            _ => return None,
+            BusCycle::InterruptAcknowledge => return None,
         }
         self.visit(end);
         let response = self.commit(request, 0);
         Some((response, end))
+    }
+}
+
+impl<M: Media> CycleSink for InPlace<'_, M> {
+    #[inline]
+    fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+        self.perform_plain(request)
+            .or_else(|| self.perform_any(request))
     }
 
     fn at_loop(&mut self, mut point: LoopPoint) -> Option<LoopSkip> {
@@ -572,7 +704,8 @@ impl<M: Media> InPlace<'_, M> {
     /// is pending, each transfer is also a step of its own.
     fn races_text_dma(&self, cycle: BusCycle) -> bool {
         matches!(cycle, BusCycle::MemoryWrite { address, value }
-            if self.mode.track_drives || !self.bus.already_holds(address, value))
+            if self.mode.track_drives
+                || (self.bus.text_dma_reads(address) && !self.bus.already_holds(address, value)))
     }
 }
 
@@ -1006,7 +1139,7 @@ impl<M: Media> Machine<M> {
                 if let Some(sub) = &mut self.sub {
                     scheduler.sub_visited.track(deadlines.track_drives);
                     ahead = (|| {
-                        let access = scheduler.main.pio_access_at(origin, main_ratio)?;
+                        let access = scheduler.main.disturbs_sub_at(origin, main_ratio)?;
                         if speculation.is_none() {
                             scheduler.sub.run_ahead(
                                 sub,
@@ -1021,24 +1154,26 @@ impl<M: Media> Machine<M> {
                         if access.is_some()
                             || *now < speculate_from
                             || deadlines.track_drives
+                            || speculation.is_some()
                             || !scheduler.sub.polls_pio()
-                            || scheduler.sub.due_at(origin, 2)? >= horizon
                         {
                             return Ok(());
                         }
-                        speculation
-                            .get_or_insert_with(|| Speculation {
-                                cpu: sub.clone(),
-                                slot: scheduler.sub,
-                                poll_boundary: bus.sub_poll_boundary(),
-                                until: horizon,
-                            })
-                            .until = horizon;
+                        let until = bus.sub_quiet_until().min(limit).max(horizon);
+                        if scheduler.sub.due_at(origin, 2)? >= until {
+                            return Ok(());
+                        }
+                        speculation = Some(Speculation {
+                            cpu: sub.clone(),
+                            slot: scheduler.sub,
+                            poll_boundary: bus.sub_poll_boundary(),
+                            until,
+                        });
                         scheduler.sub.run_ahead(
                             sub,
                             bus,
                             Cpu::Sub,
-                            sub_window,
+                            Window::new(origin, 2, until, bus.dma_hold_until),
                             &mut scheduler.sub_visited,
                             None,
                             mode(Polls::Speculative),
@@ -1063,7 +1198,7 @@ impl<M: Media> Machine<M> {
                         let Some(sub) = &mut self.sub else {
                             return Ok(());
                         };
-                        let access = scheduler.main.pio_access_at(origin, main_ratio)?;
+                        let access = scheduler.main.disturbs_sub_at(origin, main_ratio)?;
                         if let Some(at) = access {
                             speculate_from = GuestTick::new(at.value() + PIO_QUIET_TICKS);
                             if let Some(early) = speculation.take_if(|s| at < s.until) {
@@ -1132,7 +1267,10 @@ impl<M: Media> Machine<M> {
             }
             let main_io = main == next && scheduler.main.touches_devices();
             let sub_io = sub == next && scheduler.sub.touches_devices();
-            let dma_write = main == next && scheduler.main.dma_write(Cpu::Main, bus);
+            let dma_write = main == next
+                && scheduler
+                    .main
+                    .dma_write(Cpu::Main, bus, deadlines.track_drives);
             let catch_up = next >= deadlines.boundary
                 // Each DMA transfer is a step that can apply a disk change.
                 || (dma_write && deadlines.track_drives)
@@ -1166,6 +1304,8 @@ impl<M: Media> Machine<M> {
             }
 
             // Peripherals advance first. Main PIO commits before sub PIO on a tie.
+            let same_input_change =
+                next < deadlines.input_change && !(main_io && scheduler.main.moves_input_change());
             let polled = if main_io
                 && !catch_up
                 // EI invalidates the history. RETN can restore IFF1 from IFF2.
@@ -1210,7 +1350,11 @@ impl<M: Media> Machine<M> {
             };
             if catch_up {
                 // A port access may have rescheduled a device.
-                deadlines = bus.deadlines();
+                deadlines = if same_input_change {
+                    bus.next_boundary(deadlines)
+                } else {
+                    bus.deadlines()
+                };
             }
             if watching && let Some(hit) = &mut bus.watches.hit {
                 // Finish the writing instruction even past a frame boundary,

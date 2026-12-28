@@ -943,6 +943,10 @@ mod tests {
             &[0x20, 0x00],
             &[0x38, 0x01],
         ];
+        // JP P and JP PE test flags that change while a counter runs.
+        const JUMPS: [u8; 14] = [
+            0x20, 0x20, 0x20, 0x28, 0x30, 0x38, 0x18, 0xc2, 0xc2, 0xca, 0xd2, 0xc3, 0xf2, 0xea,
+        ];
         let mut rng = Rng(0x88);
         let mut skipped = 0;
         for seed in 0..2_000 {
@@ -956,9 +960,13 @@ mod tests {
                 if !rng.byte().is_multiple_of(4) {
                     code.push(0x05);
                 }
-                let jump = [0x20, 0x20, 0x20, 0x28, 0x30, 0x38, 0x18][usize::from(rng.byte()) % 7];
-                let back = start as i32 - (code.len() as i32 + 2);
-                code.extend([jump, back as u8]);
+                let jump = JUMPS[usize::from(rng.byte()) % JUMPS.len()];
+                if jump < 0x40 {
+                    let back = start as i32 - (code.len() as i32 + 2);
+                    code.extend([jump, back as u8]);
+                } else {
+                    code.extend([jump, start as u8, 0]);
+                }
             }
             code.extend([0x18, (-(code.len() as i32 + 2)) as u8]);
             let read = |pc: u16| code.get(usize::from(pc)).copied().unwrap_or(0);
@@ -988,11 +996,16 @@ mod tests {
                 assert_eq!(port_start, None);
                 assert!(fast.t_states() <= limit);
                 // A jump into an operand can reach an unsupported opcode.
+                let next = read(fast.registers.pc);
+                let unsupported = match next {
+                    0x08 | 0x10 => true,
+                    0x00..=0x3f => matches!(next & 7, 1 | 2 | 6),
+                    0xc2 | 0xc3 | 0xca | 0xd2 | 0xda => false,
+                    _ => next >= 0xc0,
+                };
                 assert!(
-                    limit - fast.t_states() < 12
-                        || matches!(read(fast.registers.pc), 0x01 | 0x08 | 0xc0..=0xff),
-                    "seed {seed}: stopped at {:02x}",
-                    read(fast.registers.pc)
+                    limit - fast.t_states() < 12 || unsupported,
+                    "seed {seed}: stopped at {next:02x}"
                 );
                 let (mut cycles, mut reads) = (0, 0);
                 while reference.t_states() < fast.t_states() {
