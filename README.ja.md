@@ -68,6 +68,7 @@ PC-8801のBIOS ROMだけは同梱できません。同梱のゲームは内蔵�
    | 環境 | ファイル | 起動するもの |
    | --- | --- | --- |
    | Windows x64 | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
+   | 32ビット版Windows | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
    | macOS 12以降（Apple silicon） | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
    | macOS 12以降（Intel） | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
    | Linux x64（Ubuntu 22.04以降） | `pc88air-<version>-linux-x64.zip` | `./pc88air` |

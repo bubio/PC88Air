@@ -1,27 +1,31 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-Builds pc88air.exe for Windows x64 as it is distributed, and checks it.
+Builds pc88air.exe for Windows as it is distributed, and checks it.
 
 .DESCRIPTION
-Writes dist/pc88air-<version>-windows-x64/: pc88air.exe, the manual and the
+Writes dist/pc88air-<version>-windows-<arch>/: pc88air.exe, the manual and the
 licenses. This folder is what package-windows.ps1 puts in the ZIP.
 
 SDL 3.4.22 is built from the pinned sdl3-src crate and linked statically, as
 is the C runtime, so pc88air.exe needs no DLL beside it. The executable is
 optimized with a profile (PGO) from a ROM-less training load. Requires CMake
 and cargo-about (see docs/building.md). With -Offline the crates must
-already be cached.
+already be cached. -Arch x86 builds for 32-bit Windows.
 
 .EXAMPLE
 ./scripts/build-windows.ps1
+
+.EXAMPLE
+./scripts/build-windows.ps1 -Arch x86
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet('x64', 'x86')] [string] $Arch = 'x64',
     [switch] $Offline
 )
 
-. (Join-Path $PSScriptRoot 'common-windows.ps1')
+. (Join-Path $PSScriptRoot 'common-windows.ps1') -Arch $Arch
 $buildOptions = @('--locked')
 if ($Offline) {
     $buildOptions += '--offline'
@@ -45,12 +49,14 @@ try {
     # training load (crates/pc88-app/examples/pgo_train.rs) records which
     # branches the emulation takes, and the shipped build is optimized with
     # that profile. Guest output is unchanged; only the machine code differs.
+    # llvm-profdata comes with the host's toolchain, not with the target.
     $sysroot = (& rustc --print sysroot) -join ''
-    $profdata = Join-Path $sysroot "lib/rustlib/$Pc88Target/bin/llvm-profdata.exe"
+    $hostTarget = (& rustc -vV) -match '^host: ' -replace '^host: '
+    $profdata = Join-Path $sysroot "lib/rustlib/$hostTarget/bin/llvm-profdata.exe"
     if (-not (Test-Path -LiteralPath $profdata)) {
         throw 'llvm-profdata was not found. Install it with: rustup component add llvm-tools'
     }
-    $pgo = Join-Path $layout.TargetDirectory 'pgo'
+    $pgo = Join-Path $layout.TargetDirectory "pgo/$Pc88Target"
     $raw = Join-Path $pgo 'raw'
     if (Test-Path -LiteralPath $raw) {
         Remove-Item -LiteralPath $raw -Recurse

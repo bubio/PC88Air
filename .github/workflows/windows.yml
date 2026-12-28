@@ -30,15 +30,27 @@ permissions:
   contents: read
 
 jobs:
+  # The same scripts as a local build: test-windows.ps1, build-windows.ps1 and
+  # package-windows.ps1. There is no 32-bit runner: x86 is cross-compiled on
+  # x64 Windows, which also runs it.
   windows:
-    name: Windows x64
+    name: Windows ${{ matrix.arch }}
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
       # Keeps the dependencies, including the SDL that sdl3-sys builds with
       # CMake, between runs. The key covers Cargo.lock, the toolchain and
       # .cargo/config.toml.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+      - name: Add the 32-bit Rust target
+        if: matrix.arch == 'x86'
+        run: rustup target add i686-pc-windows-msvc
       # The release binary saves building cargo-about from source (~4 min).
       # Its version must match $CargoAboutVersion in common-windows.ps1.
       - name: Fetch and verify cargo-about
@@ -55,38 +67,41 @@ jobs:
           & "$env:SystemRoot\System32\tar.exe" -xzf $bundle -C $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Join-Path $env:RUNNER_TEMP $name >> $env:GITHUB_PATH
-      # The same scripts as a local build.
       - name: Test
         shell: pwsh
-        run: ./scripts/test-windows.ps1
+        run: ./scripts/test-windows.ps1 -Arch ${{ matrix.arch }}
       - name: Build
         shell: pwsh
-        run: ./scripts/build-windows.ps1
+        run: ./scripts/build-windows.ps1 -Arch ${{ matrix.arch }}
       - name: Package
         id: package
         shell: pwsh
         run: |
-          $archive = ./scripts/package-windows.ps1 | Select-Object -Last 1
+          $archive = ./scripts/package-windows.ps1 -Arch ${{ matrix.arch }} | Select-Object -Last 1
           "archive=$($archive.FullName)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@v4
         with:
-          name: pc88air-windows-x64
+          name: pc88air-windows-${{ matrix.arch }}
           path: ${{ steps.package.outputs.archive }}
           if-no-files-found: error
 
   clean-distribution:
-    name: Windows x64 clean distribution
+    name: Windows ${{ matrix.arch }} clean distribution
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     needs: windows
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: pc88air-windows-x64
+          name: pc88air-windows-${{ matrix.arch }}
       - name: Verify the ZIP and headless MCP
         shell: pwsh
         run: |
-          $archive = Get-Item 'pc88air-*-windows-x64.zip'
+          $archive = Get-Item 'pc88air-*-windows-${{ matrix.arch }}.zip'
           # The files sit in a folder named like the ZIP.
           $folder = $archive.BaseName
           $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
@@ -157,11 +172,15 @@ jobs:
           }
 
   publish-release:
-    name: Publish the Windows x64 release asset
+    name: Publish the Windows ${{ matrix.arch }} release asset
     if: github.event_name == 'release'
     needs: clean-distribution
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
     permissions:
       contents: write
     uses: ./.github/workflows/publish-release-assets.yml
     with:
-      artifact: pc88air-windows-x64
+      artifact: pc88air-windows-${{ matrix.arch }}
