@@ -354,8 +354,9 @@ fn disk_firmware_receives_seek_irq_at_halt_without_losing_sense_status() {
     assert!(!machine.sub_cpu().unwrap().halted());
     machine.run_until(GuestTick::new(115_000), |_| {}).unwrap();
     assert_eq!(machine.read_sub_memory(0x4000), 0x5a);
-    assert!(!machine.sub_irq());
+    assert!(machine.sub_irq());
     machine.write_sub_port(0xfb, 8);
+    assert!(!machine.sub_irq());
     assert_eq!(machine.read_sub_port(0xfb), 0x68);
     assert_eq!(machine.read_sub_port(0xfb), 0);
 }
@@ -445,6 +446,67 @@ fn an_irq_raised_before_the_sub_cpu_halts_wakes_it_at_once() {
             assert!(machine.sub_cpu().unwrap().registers.de > 3, "{delay}");
         }
     }
+}
+
+/// Accepts any format, of a disk in either drive.
+struct Formattable;
+
+impl Media for Formattable {
+    fn ready(&self, _: u8) -> bool {
+        true
+    }
+    fn write_protected(&self, _: u8) -> bool {
+        false
+    }
+    fn sector_count(&self, _: Track) -> usize {
+        0
+    }
+    fn sector(&self, _: Track, _: usize) -> Option<Sector<'_>> {
+        None
+    }
+    fn write_sector(&mut self, _: Track, _: usize, _: &[u8], _: bool) -> Result<(), MediaError> {
+        Err(MediaError::MissingSector)
+    }
+    fn format_track(&mut self, _: Track, _: &[SectorId], _: u8) -> Result<(), MediaError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn one_result_irq_ends_every_halt_until_the_result_is_read() {
+    // 摩訶迦羅 formats its player disk like this. It feeds WRITE ID a byte per
+    // interrupt, sees the execution bit drop on the result's interrupt, and
+    // then does EI / HALT once more before it reads the result.
+    let mut sub = vec![
+        0x31, 0x00, 0x60, 0x21, 0x40, 0x00, // LD SP,6000h / LD HL,0040h
+        0x01, 0xfb, 0x06, 0xed, 0xb3, // LD BC,06FBh / OTIR (command)
+        0xfb, 0x76, 0xdb, 0xfa, 0xe6, 0x20, // EI / HALT / IN A,(FAh) / AND 20h
+        0x28, 0x04, 0xed, 0xa3, 0x18, 0xf4, // JR Z,done / OUTI / JR
+        0xfb, 0x76, 0xf3, // done: EI / HALT / DI
+        0x21, 0x00, 0x40, 0x01, 0xfb, 0x07, 0xed, 0xb2, // read seven result bytes
+        0xfb, 0x76, 0x3e, 0x5a, 0x32, 0x20, 0x40, 0x76, // the line is down again
+    ];
+    sub.resize(0x40, 0);
+    sub.extend([0x4d, 0x00, 0x01, 0x02, 0x36, 0xe5]); // two sectors of N = 1
+    sub.extend([0, 0, 1, 1, 0, 0, 2, 1]);
+    let roms = RomSet {
+        n88: vec![0x76],
+        disk_rom: sub,
+        ..RomSet::default()
+    };
+    let profile = MachineProfile::default();
+    let mut machine = Machine::new(profile, BasicMode::V2, true, roms, Formattable);
+    machine.write_sub_memory(0x4006, 0xff);
+    machine.write_sub_memory(0x4020, 0);
+    machine.run_until(GuestTick::new(40_000), |_| {}).unwrap();
+
+    let result: Vec<u8> = (0..7)
+        .map(|i| machine.read_sub_memory(0x4000 + i))
+        .collect();
+    assert_eq!(result, [0, 0, 0, 0, 0, 2, 1]);
+    assert!(!machine.sub_irq());
+    assert!(machine.sub_cpu().unwrap().halted());
+    assert_eq!(machine.read_sub_memory(0x4020), 0);
 }
 
 #[test]
