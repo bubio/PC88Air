@@ -188,7 +188,7 @@ impl Slot {
         mode: Ahead,
     ) -> Result<(), RunError> {
         // Neither line changes before the horizon without a port cycle.
-        let mut line = match side {
+        let line = match side {
             Cpu::Main => bus.irq.selected().is_some(),
             Cpu::Sub => bus.fdc.irq(),
         };
@@ -270,9 +270,6 @@ impl Slot {
             }
             let response = ahead.commit(request, self.instruction_started_at);
             self.pending = None;
-            if request.cycle() == BusCycle::InterruptAcknowledge {
-                line = ahead.bus.fdc.irq();
-            }
             cpu.complete_cycle_with(request, response, &mut ahead)?;
         }
     }
@@ -352,7 +349,8 @@ impl Slot {
 }
 
 /// Whether this cycle of the sub CPU reads the FDC status or acknowledges its
-/// interrupt. Both see the same state until the FDC's next event.
+/// interrupt. The status stays the same until the FDC's next event, and an
+/// acknowledge does not reach the FDC.
 fn is_stable_fdc_access(cycle: BusCycle) -> bool {
     matches!(cycle, BusCycle::InterruptAcknowledge)
         || matches!(cycle, BusCycle::IoRead(port) if port as u8 == 0xfa)
@@ -398,8 +396,6 @@ impl Ahead {
         match (side, cycle) {
             (Cpu::Main, BusCycle::IoRead(port)) if bus.is_stable_status(port) => true,
             (Cpu::Main, _) => bus.is_private_port(cycle),
-            // `Speculation` cannot take an acknowledge back.
-            (Cpu::Sub, BusCycle::InterruptAcknowledge) => self.pio != PioAhead::Speculative,
             (Cpu::Sub, _) => is_stable_fdc_access(cycle),
         }
     }
@@ -933,10 +929,8 @@ fn perform<M: Media>(
         (Cpu::Main, BusCycle::InterruptAcknowledge) => {
             BusResponse::Read(bus.irq.acknowledge().unwrap_or(0xff))
         }
-        (Cpu::Sub, BusCycle::InterruptAcknowledge) => {
-            bus.fdc.acknowledge_irq();
-            BusResponse::Read(0)
-        }
+        // The FDC holds its line until the sub CPU serves it.
+        (Cpu::Sub, BusCycle::InterruptAcknowledge) => BusResponse::Read(0),
     }
 }
 

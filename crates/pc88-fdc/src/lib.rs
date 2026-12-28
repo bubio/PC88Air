@@ -126,7 +126,7 @@ struct Transfer {
     /// The read follows slots, not records (EOT < R): the command's head
     /// select and H, which the TC result after the last slot is built from.
     logical: Option<(u8, u8)>,
-    previous_read: Option<Location>,
+    previous: Option<Location>,
     missing_id: Option<SectorId>,
     id: SectorId,
     /// The command's CHRN, which an N-mismatch read reports unchanged.
@@ -209,7 +209,7 @@ struct Drive {
     seek: Option<Seek>,
     interrupt: Option<(u8, u8)>,
     seek_irq: bool,
-    /// The seek ended during execution; its IRQ waits for execution to end.
+    /// Keeps the seek's IRQ off the line until execution ends.
     seek_irq_held: bool,
 }
 
@@ -221,7 +221,8 @@ pub struct Fdc {
     drives: [Drive; 4],
     step_cycles: u64,
     result_irq: bool,
-    byte_irq_acknowledged: bool,
+    /// Unused. It keeps the layout of version 1 save states.
+    reserved: bool,
     /// Port F4's TD bit is clear: the 96TPI mechanism steps twice per cylinder.
     double_step: [bool; CONNECTED_DRIVES],
 }
@@ -234,7 +235,7 @@ impl Default for Fdc {
             drives: std::array::from_fn(|_| Drive::default()),
             step_cycles: 16_000,
             result_irq: false,
-            byte_irq_acknowledged: false,
+            reserved: false,
             double_step: [false; CONNECTED_DRIVES],
         }
     }
@@ -321,10 +322,14 @@ impl Fdc {
             })
     }
 
+    /// The INT line. It is a level: the CPU's acknowledge does not reach the
+    /// controller, which drops the line once a data byte moves, the first
+    /// result byte is read or Sense Interrupt Status takes the seek end.
+    /// 摩訶迦羅's formatter halts twice on one result interrupt.
     pub fn irq(&self) -> bool {
         self.result_irq
             || self.drives.iter().any(|drive| self.seek_irq_visible(drive))
-            || !self.byte_irq_acknowledged && self.byte_ready()
+            || self.byte_ready()
     }
 
     /// A seek that ends during execution stays off the line until execution
@@ -339,16 +344,12 @@ impl Fdc {
         matches!(self.phase, Phase::Transfer(_) | Phase::DelayedResult { .. })
     }
 
-    /// Clears the delivered interrupt without consuming seek or command results.
-    pub fn acknowledge_irq(&mut self) {
-        self.result_irq = false;
-        let executing = self.executing();
+    /// Moving a data byte drops the line whatever raised it, as in
+    /// Bubilator88Core. A seek end still pending returns after execution.
+    fn hold_seek_irqs(&mut self) {
         for drive in &mut self.drives {
-            if !(drive.seek_irq_held && executing) {
-                drive.seek_irq = false;
-            }
+            drive.seek_irq_held = drive.seek_irq;
         }
-        self.byte_irq_acknowledged = self.byte_ready();
     }
 
     /// Returns the next byte-ready, result or seek boundary.
@@ -421,6 +422,7 @@ impl Fdc {
         let Phase::Transfer(mut transfer) = std::mem::take(&mut self.phase) else {
             return 0xff;
         };
+        self.hold_seek_irqs();
         let byte = transfer.bytes[transfer.cursor];
         transfer.cursor += 1;
         if transfer.cursor == transfer.bytes.len() {
@@ -475,10 +477,13 @@ impl Fdc {
         match &mut self.phase {
             Phase::Transfer(transfer) => {
                 let mut result = transfer.result(0);
-                if transfer.direction.reads() && !read_error(result.st1, result.st2) {
-                    result.id = transfer.next_read_id();
+                if !read_error(result.st1, result.st2) {
+                    if transfer.direction.reads() {
+                        result.id = transfer.next_read_id();
+                    }
+                    // The next sector is loaded but untouched.
                     if transfer.cursor == 0
-                        && let Some(previous) = transfer.previous_read
+                        && let Some(previous) = transfer.previous
                     {
                         result.st0 = (result.st0 & !4) | (previous.track.head << 2);
                     }
@@ -511,7 +516,7 @@ impl Fdc {
                 self.result_irq = true;
             }
             // As in Bubilator88Core, TC raises the result IRQ again even after
-            // the sub CPU acknowledged it, so its EI/HALT after TC wakes.
+            // the first result byte dropped it.
             Phase::Result { .. } => self.result_irq = true,
             _ => {}
         }
@@ -560,7 +565,6 @@ impl Fdc {
             0x07 | 0x0f => {
                 let target = if bytes[0] & 0x1f == 7 { 0 } else { bytes[2] };
                 let drive = &mut self.drives[usize::from(unit)];
-                drive.seek_irq_held = false;
                 if usize::from(unit) >= CONNECTED_DRIVES {
                     drive.interrupt = Some((unit | 0x20 | ABNORMAL | NOT_READY, cylinder));
                     drive.seek_irq = true;
@@ -669,7 +673,7 @@ impl Fdc {
             end_record: bytes[6],
             multi_track: bytes[0] & 0x80 != 0,
             logical: None,
-            previous_read: None,
+            previous: None,
             missing_id: None,
             id,
             command_id: id,
@@ -741,13 +745,12 @@ impl Fdc {
 
     fn arm_transfer(&mut self, mut transfer: Transfer, delay: u64) {
         transfer.ready_at = self.now + u128::from(delay);
-        self.byte_irq_acknowledged = false;
         self.phase = Phase::Transfer(transfer);
     }
 
     fn finish_read_sector(&mut self, mut transfer: Transfer, media: &impl Media) {
         let next = transfer.next_read_id();
-        transfer.previous_read = transfer.locations.pop_front();
+        transfer.previous = transfer.locations.pop_front();
         // Read Diagnostic reports ID and data errors but reads on to EOT.
         let continues = transfer.diagnostic.is_some() || !read_error(transfer.st1, transfer.st2);
         if continues && transfer.load_sector(media) {
@@ -778,6 +781,7 @@ impl Fdc {
         let Phase::Transfer(mut transfer) = std::mem::take(&mut self.phase) else {
             return;
         };
+        self.hold_seek_irqs();
         transfer.bytes[transfer.cursor] = value;
         transfer.cursor += 1;
         if transfer.cursor < transfer.bytes.len() {
@@ -785,12 +789,15 @@ impl Fdc {
             return;
         }
         let result = match transfer.direction {
-            Direction::Write { deleted } => match transfer.locations.pop_front() {
-                Some(location) => {
-                    media.write_sector(location.track, location.slot, &transfer.bytes, deleted)
+            Direction::Write { deleted } => {
+                transfer.previous = transfer.locations.pop_front();
+                match transfer.previous {
+                    Some(location) => {
+                        media.write_sector(location.track, location.slot, &transfer.bytes, deleted)
+                    }
+                    None => Err(MediaError::MissingSector),
                 }
-                None => Err(MediaError::MissingSector),
-            },
+            }
             Direction::Format { track, fill } => {
                 let ids: Vec<SectorId> = transfer
                     .bytes
@@ -866,12 +873,15 @@ impl Fdc {
             terminal_id,
         };
         self.result_irq = irq;
+        for drive in &mut self.drives {
+            drive.seek_irq_held = false;
+        }
     }
 }
 
 impl Transfer {
     fn next_read_id(&self) -> SectorId {
-        if self.cursor == 0 && self.previous_read.is_some() {
+        if self.cursor == 0 && self.previous.is_some() {
             return self.id;
         }
         if let Some(next) = self.locations.get(1) {
