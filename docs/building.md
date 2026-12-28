@@ -7,6 +7,7 @@ SDL3（3.4.22）は、`Cargo.lock` で固定した `sdl3-src` クレートのソ
 | OS | ターゲット | 状態 |
 | --- | --- | --- |
 | Windows x64 | `x86_64-pc-windows-msvc` | Tier 1 |
+| Windows x86 | `i686-pc-windows-msvc` | 対応（32ビット版） |
 | macOS（Apple silicon） | `aarch64-apple-darwin` | 対応（macOS 12以降） |
 | macOS（Intel） | `x86_64-apple-darwin` | 対応（macOS 12以降） |
 | Linux x64 | `x86_64-unknown-linux-gnu` | 対応（Ubuntu 22.04以降） |
@@ -36,13 +37,13 @@ cd PC88Air
 
 | OS | 出力 |
 | --- | --- |
-| Windows x64 | `dist\pc88air-<version>-windows-x64\pc88air.exe` |
+| Windows | `dist\pc88air-<version>-windows-<arch>\pc88air.exe` |
 | macOS | `dist/pc88air-<version>-macos-<arch>/PC88Air.app` |
 | Linux | `dist/pc88air-<version>-linux-<arch>/pc88air` |
 
-macOSの `<arch>` は、Apple siliconでは `apple-silicon`、Intel Macでは `intel` です。ユニバーサルバイナリーは作らず、ビルドしたMacのアーキテクチャーの物だけを作ります。Linuxの `<arch>` は `x64`、`arm64`、`armhf` です。
+Windowsの `<arch>` は `x64` と `x86` です。macOSの `<arch>` は、Apple siliconでは `apple-silicon`、Intel Macでは `intel` です。ユニバーサルバイナリーは作らず、ビルドしたMacのアーキテクチャーの物だけを作ります。Linuxの `<arch>` は `x64`、`arm64`、`armhf` です。
 
-スクリプトは引数を取りません。例外は、取得済みのクレートで済ませるWindowsの `-Offline` と、32ビットARM版をクロスビルドするLinuxの `armhf` です。`cargo run` などの開発中の操作は、どのOSでもCargoを直接使えます。
+スクリプトは引数を取りません。例外は、取得済みのクレートで済ませるWindowsの `-Offline`、32ビット版を作るWindowsの `-Arch x86`、32ビットARM版をクロスビルドするLinuxの `armhf` です。`cargo run` などの開発中の操作は、どのOSでもCargoを直接使えます。
 
 ```sh
 cargo run -p pc88air -- -romdir "$HOME/PC88/roms" "$HOME/PC88/disks/game.d88"
@@ -72,7 +73,7 @@ cargo install cargo-about --version 0.9.3 --locked --features cli
 
 元画像 `assets/AppIcon.png`（1024×1024）を差し替えたときは、WindowsのPowerShell 7で `./scripts/build-icons.ps1` を実行します。角丸の `assets/rounded.png`（macOSの.appとREADME）、`assets/window.png`（SDLウィンドウ）、`assets/pc88air.ico`（Windows実行ファイル）をまとめて更新します。生成済みのファイルをリポジトリに含めているので、通常のビルドではこの手順は不要です。
 
-## Windows x64
+## Windows（x64／x86）
 
 ### 必要なもの
 
@@ -89,11 +90,22 @@ cargo install cargo-about --version 0.9.3 --locked --features cli
 ./scripts/package-windows.ps1
 ```
 
-`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`crates/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして実行し、得たプロファイル（`target\pgo\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
+`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`crates/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして実行し、得たプロファイル（`target\pgo\<target>\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
 
-`package-windows.ps1` は `dist\pc88air-<version>-windows-x64.zip` を作ります。ZIPの中では、Linuxと同じく `pc88air-<version>-windows-x64` フォルダーにファイルをまとめます。出力フォルダーに決まったファイル以外があると失敗します。
+`package-windows.ps1` は `dist\pc88air-<version>-windows-<arch>.zip` を作ります。ZIPの中では、Linuxと同じく `pc88air-<version>-windows-<arch>` フォルダーにファイルをまとめます。出力フォルダーに決まったファイル以外があると失敗します。
 
 PowerShellは裸の `--` を取り除くので、`cargo run` に引数を渡すときは `'--'` と引用します。
+
+### 32ビット版（x86）
+
+64ビットのWindowsでクロスビルドし、テストとPGOの学習もそのまま実行します。必要なものはx64と同じで、Rustのターゲットだけを加えます。
+
+```powershell
+rustup target add i686-pc-windows-msvc
+./scripts/test-windows.ps1 -Arch x86
+./scripts/build-windows.ps1 -Arch x86
+./scripts/package-windows.ps1 -Arch x86
+```
 
 ## macOS（Apple silicon／Intel）
 
@@ -180,7 +192,7 @@ ARMv7とNEONを使うので、ARMv6の初代Raspberry PiとZeroでは動きま�
 
 GitHub Actionsで、ローカルと同じスクリプトを実行します。どのジョブも、テスト、ビルド、配布物の順に実行し、ZIPを成果物として保存します。
 
-- `.github/workflows/windows.yml`: Windows x64。手動実行とリリースのときは、新しいランナーにZIPを展開し、ヘッドレスMCPと、画面付きの起動と終了も確認します。
+- `.github/workflows/windows.yml`: Windowsのx64版とx86版を別々に作ります。どちらもx64のランナーでビルドしてテストします。手動実行とリリースのときは、新しいランナーにZIPを展開し、ヘッドレスMCPと、画面付きの起動と終了も確認します。
 - `.github/workflows/macos.yml`: macOSのApple silicon版とIntel版を別々に作ります。Apple silicon版は `macos-26`、Intel版は `macos-26-intel` のランナーで、それぞれネイティブにビルドしてテストします。
 - `.github/workflows/linux.yml`: Linuxのx64版、arm64版、armhf版を別々に作ります（Ubuntu 22.04）。armhf版はarm64のランナーでクロスビルドし、QEMUでテストします。
 
@@ -193,7 +205,7 @@ pushとpull requestでは、ビルドに関わるファイルが変わったと�
 1. `Cargo.toml` の `[workspace.package]` の `version` と、`[workspace.metadata]` の `build-number`（macOSの `CFBundleVersion` と、Windowsのファイルバージョンの4番目の数字。リリースごとに1ずつ増やす）を上げてコミットし、pushする。
 2. GitHubで `v<version>`（例: `v1.0.0`）のタグのReleaseを作り、公開する。
 
-公開すると、Windows、macOS（Apple siliconとIntel）、Linux（x64、arm64、armhf）のCIがそれぞれビルドと配布物の確認を行い、`.github/workflows/publish-release-assets.yml` が配布物をReleaseに添付します。Windowsはクリーンな環境での確認（`clean-distribution`）も行います。タグと `version` が一致しない場合は、添付せずに失敗します。
+公開すると、Windows（x64とx86）、macOS（Apple siliconとIntel）、Linux（x64、arm64、armhf）のCIがそれぞれビルドと配布物の確認を行い、`.github/workflows/publish-release-assets.yml` が配布物をReleaseに添付します。Windowsはクリーンな環境での確認（`clean-distribution`）も行います。タグと `version` が一致しない場合は、添付せずに失敗します。
 
 ## テストに使う資産
 
