@@ -24,9 +24,9 @@ OSに合ったZIPを入手して展開します。画面・音声・入力には
 
 初回はアプリを起動し、[ROMの設定](#romの初回設定)で、ROMフォルダーを選ぶか、ROMなしで始めます。ゲームを始めるにはD88の作業用コピーをウィンドウにドロップします。次回はアプリだけを起動すると、前回の終了時点から再開できます。
 
-### Windows x64
+### Windows（x64／x86）
 
-ZIPを展開し、`pc88air.exe` をダブルクリックします。
+64ビット版のWindowsでは `windows-x64`、32ビット版のWindowsでは `windows-x86` のZIPを入手します。ZIPを展開し、`pc88air.exe` をダブルクリックします。
 
 ### macOS（Apple silicon／Intel）
 

@@ -68,6 +68,7 @@ The one battery we can't include is the PC-8801 BIOS ROM. PC88Air has a small bo
    | System | File | Start |
    | --- | --- | --- |
    | Windows x64 | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
+   | 32-bit Windows | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
    | macOS 12 or later (Apple silicon) | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
    | macOS 12 or later (Intel) | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
    | Linux x64 (Ubuntu 22.04 or later) | `pc88air-<version>-linux-x64.zip` | `./pc88air` |
