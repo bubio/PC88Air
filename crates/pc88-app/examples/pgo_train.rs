@@ -2,15 +2,15 @@
 //!
 //! `scripts/build-windows.ps1` and `scripts/build-linux.sh` build this with
 //! `-Cprofile-generate`, run it and build `pc88air` with the merged profile.
-//! The programs are small ROM-less loops and one that does the work of a game,
-//! so no real ROM or disk is needed. They run through `Session`, the path the
+//! The programs are small ROM-less loops, one that does the work of a game and
+//! one that loads from a disk made here, so no real ROM or disk is needed. They run through `Session`, the path the
 //! desktop and MCP take: `Machine<DiskMedia>` is instantiated in this crate,
 //! so its profile applies to the shipped executable as well.
 
 use std::num::NonZeroU32;
 
 use pc88_app::{BootConfig, BootSource, CpuClock, Session, SessionMode};
-use pc88_machine::{DiskMedia, RomSet};
+use pc88_machine::{D88Container, DiskMedia, ImageRef, RomSet};
 
 /// Frames per scene and clock, through each of the two frame paths.
 const FRAMES: u32 = 30;
@@ -169,6 +169,86 @@ fn disk_waits() -> [Vec<u8>; 2] {
     ]
 }
 
+/// A disk whose tracks have 16 sectors of 256 bytes.
+fn disk() -> DiskMedia {
+    const HEADER: usize = 0x2b0;
+    const SECTOR: usize = 16 + 256;
+    let mut track = Vec::new();
+    for record in 1..=16 {
+        track.extend([0, 0, record, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        track.extend((0..=255_u8).map(|i| i.wrapping_mul(37) ^ record));
+    }
+    let size = HEADER + 16 * SECTOR;
+    let mut bytes = vec![0; HEADER];
+    bytes[0x1c..0x20].copy_from_slice(&(size as u32).to_le_bytes());
+    bytes[0x20..0x24].copy_from_slice(&(HEADER as u32).to_le_bytes());
+    bytes.extend(track);
+    let mut media = DiskMedia::default();
+    let container = media.add(D88Container::parse(bytes).expect("a disk image"));
+    let image = ImageRef {
+        container,
+        image_index: 0,
+    };
+    assert!(media.set_mount(1, Some(image)));
+    media
+}
+
+/// Asks the disk CPU for bytes by toggling bit 5 of port C, and stores them
+/// below 9100h, whose byte counts the 256-byte blocks.
+fn receiver() -> Vec<u8> {
+    rom(&[
+        0xf3, 0x3e, 0x91, 0xd3, 0xff, 0x16, 0x00, 0x21, 0x00, 0x90, // LD D,0 / LD HL,9000h
+        0x7a, 0xee, 0x20, 0x57, 0xd3, 0xfe, // ask
+        0xdb, 0xfe, 0x0f, 0x30, 0xfb, // until bit 0 is set
+        0xdb, 0xfc, 0x77, 0x2c, // IN A,(FCh) / LD (HL),A / INC L
+        0x7a, 0xee, 0x20, 0x57, 0xd3, 0xfe, // ask
+        0xdb, 0xfe, 0xe6, 0x01, 0x20, 0xfa, // until bit 0 is clear
+        0xdb, 0xfc, 0x77, 0x2c, 0x20, 0xdf, // the next two bytes
+        0x24, 0x34, 0x25, 0x18, 0xda, // INC H / INC (HL) / DEC H
+    ])
+}
+
+/// Reads a track over and over, one interrupt a byte, and hands on each byte
+/// when the main CPU asks for it.
+fn sender() -> Vec<u8> {
+    let mut code = vec![
+        0x3e, 0x91, 0xd3, 0xff, 0x11, 0x02, 0x00, // LD DE,0002h
+        0x21, 0x40, 0x00, 0x01, 0xfb, 0x09, // LD HL,command / LD BC,09FBh
+        0xdb, 0xfa, 0x07, 0x30, 0xfb, 0xed, 0xa3, 0x20, 0xf7, // send it
+        0xfb, 0x76, 0xdb, 0xfa, 0xe6, 0x20, 0x28, 0x17, // a byte, or the result
+        0xdb, 0xfb, 0xd3, 0xfd, // IN A,(FBh) / OUT (FDh),A
+        0xdb, 0xfe, 0xab, 0xe6, 0x02, 0x20, 0xf9, // until bit 1 is as in E
+        0x7b, 0xee, 0x02, 0x5f, 0x7a, 0xee, 0x10, 0x57, 0xd3, 0xfe, // answer
+        0x18, 0xe1, //
+        0xdb, 0xfa, 0xe6, 0x10, 0x28, 0xcc, 0xdb, 0xfb, 0x18, 0xf6, // result
+    ];
+    code.resize(0x40, 0);
+    // READ DATA from sector 1 to the end of the track.
+    code.extend([0x46, 0, 0, 0, 1, 1, 16, 0x0e, 0xff]);
+    code
+}
+
+fn train_loading() {
+    for cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let roms = RomSet {
+            n88: receiver(),
+            disk_rom: sender(),
+            ..RomSet::default()
+        };
+        let config = BootConfig {
+            cpu_clock,
+            boot_source: BootSource::Rom,
+            ..BootConfig::default()
+        };
+        let mut session = Session::new(config, SessionMode::Headless, roms, disk());
+        for _ in 0..GAME_FRAMES {
+            session.explicit_frame().expect("a frame");
+        }
+        let blocks = session.machine().peek_main_memory(0x9100);
+        assert!(blocks > 50, "{blocks} blocks loaded");
+    }
+}
+
 fn train_game() {
     for cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
         for disk_rom in disk_waits().into_iter().chain([Vec::new()]) {
@@ -197,6 +277,7 @@ fn train_game() {
 
 fn main() {
     train_game();
+    train_loading();
     let frames = NonZeroU32::new(FRAMES).expect("a positive frame count");
     for program in programs() {
         for cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {

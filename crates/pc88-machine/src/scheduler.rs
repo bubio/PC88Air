@@ -110,32 +110,37 @@ impl Slot {
 
     /// The sub CPU reads PIO port C, which has no effect on the peer.
     fn polls_pio(self) -> bool {
-        matches!(self.pending.map(BusRequest::cycle), Some(BusCycle::IoRead(port)) if port as u8 == SUB_PIO_STATUS)
+        self.pending
+            .is_some_and(|request| reads_pio_status(request.cycle()))
     }
 
-    /// When the main CPU, if it is about to, accesses the PIO or programs the
-    /// CRTC, which can end the frame earlier.
-    fn disturbs_sub_at(self, origin: GuestTick, ratio: u64) -> Result<Option<GuestTick>, RunError> {
+    fn accesses_pio<M: Media>(self, bus: &Bus<M>) -> bool {
+        self.pending
+            .is_some_and(|request| bus.is_pio(request.cycle()))
+    }
+
+    /// Whether the main CPU is about to change what a speculating sub CPU
+    /// relies on: the PIO, or the CRTC, which can end the frame earlier.
+    /// Reading the PIO status has no effect on the peer.
+    fn disturbs_sub<M: Media>(self, bus: &Bus<M>) -> bool {
         match self.pending.map(BusRequest::cycle) {
-            Some(BusCycle::IoRead(port) | BusCycle::IoWrite { port, .. }) if port as u8 >= 0xfc => {
-                self.due_at(origin, ratio).map(Some)
-            }
-            Some(BusCycle::IoWrite { port, .. }) if port as u8 == CRTC_PARAMETER => {
-                self.due_at(origin, ratio).map(Some)
-            }
-            _ => Ok(None),
+            Some(BusCycle::IoWrite { port, .. }) if port as u8 == CRTC_PARAMETER => true,
+            Some(cycle) => bus.is_pio(cycle) && !reads_pio_status(cycle),
+            None => false,
         }
     }
 
-    /// PIO reads still commit in CPU order. Only the passage of device
-    /// time can be deferred: FDC status is stable until its next event.
-    fn polls_status<M: Media>(self, cpu: Cpu, bus: &Bus<M>) -> bool {
-        let Some(BusCycle::IoRead(port)) = self.pending.map(BusRequest::cycle) else {
+    /// Accesses that do not need the devices to catch up. The PIO does not
+    /// depend on time.
+    fn ignores_time<M: Media>(self, cpu: Cpu, bus: &Bus<M>) -> bool {
+        let Some(cycle) = self.pending.map(BusRequest::cycle) else {
             return false;
         };
-        match cpu {
-            Cpu::Sub => matches!(port as u8, 0xfa | 0xfc..=0xff),
-            Cpu::Main => port as u8 >= 0xfc || bus.is_stable_status(port),
+        match (cpu, cycle) {
+            (Cpu::Sub, _) if is_stable_fdc_access(cycle) => true,
+            (Cpu::Main, BusCycle::IoRead(port)) if port as u8 >= 0xfc => true,
+            (Cpu::Main, BusCycle::IoRead(port)) if bus.is_stable_status(port) => true,
+            _ => bus.is_pio(cycle),
         }
     }
 
@@ -147,7 +152,7 @@ impl Slot {
     /// `visited` records each considered completion time, where the interleaved
     /// loop would have stepped, if it tracks them. `idle` skips waiting loops.
     ///
-    /// `mode.polls` lets the sub CPU also read the status of the PIO.
+    /// `mode.pio` lets it also access the PIO.
     #[expect(clippy::too_many_arguments, reason = "the scheduler's hot loop state")]
     #[inline]
     fn run_ahead<M: Media>(
@@ -168,8 +173,10 @@ impl Slot {
         self.run_cycles_ahead(cpu, bus, side, window, visited, idle, mode)
     }
 
-    /// The part of `run_ahead` after its usual early return.
+    /// The part of `run_ahead` after its usual early return. Copies of it at
+    /// each call would not fit in a small instruction cache with the rest.
     #[expect(clippy::too_many_arguments, reason = "the scheduler's hot loop state")]
+    #[inline(never)]
     fn run_cycles_ahead<M: Media>(
         &mut self,
         cpu: &mut Z80,
@@ -181,7 +188,7 @@ impl Slot {
         mode: Ahead,
     ) -> Result<(), RunError> {
         // Neither line changes before the horizon without a port cycle.
-        let line = match side {
+        let mut line = match side {
             Cpu::Main => bus.irq.selected().is_some(),
             Cpu::Sub => bus.fdc.irq(),
         };
@@ -205,14 +212,9 @@ impl Slot {
                         visited.times.push(window.tick(t));
                     }
                 };
-                let until = match mode.polls {
-                    Polls::None => None,
-                    Polls::Before(until) => Some(until),
-                    Polls::Speculative => Some(window.end),
-                };
-                let port_start = if let Some(until) = until {
+                let port_start = if let Some(until) = mode.pio.until(window) {
                     let mut poll = PolledPort {
-                        port: SUB_PIO_STATUS,
+                        port: PIO_STATUS,
                         value: bus.sub_pio_status(),
                         until,
                         reads: 0,
@@ -255,7 +257,7 @@ impl Slot {
             if request.completes_at() >= window.end
                 || (self.touches_devices() && !self.runs_port_ahead(side, ahead.bus, mode))
                 || self.dma_write(side, ahead.bus, mode.track_drives)
-                || (mode.polls == Polls::Speculative
+                || (mode.pio == PioAhead::Speculative
                     && matches!(request.cycle(), BusCycle::MemoryWrite { .. }))
             {
                 return Ok(());
@@ -268,23 +270,17 @@ impl Slot {
             }
             let response = ahead.commit(request, self.instruction_started_at);
             self.pending = None;
+            if request.cycle() == BusCycle::InterruptAcknowledge {
+                line = ahead.bus.fdc.irq();
+            }
             cpu.complete_cycle_with(request, response, &mut ahead)?;
         }
     }
 
-    /// Reads of a stable status and accesses to private ports need no
-    /// synchronization, except that each can apply a pending media change.
     fn runs_port_ahead<M: Media>(self, side: Cpu, bus: &Bus<M>, mode: Ahead) -> bool {
-        if side == Cpu::Sub {
-            return self.polls_pio()
-                && self
-                    .pending
-                    .is_some_and(|request| mode.polls.allow(request.completes_at()));
-        }
-        !mode.track_drives
-            && self
-                .pending
-                .is_some_and(|request| main_port_runs_ahead(bus, request.cycle()))
+        self.pending.is_some_and(|request| {
+            mode.allows_port(bus, side, request.cycle(), request.completes_at())
+        })
     }
 
     // A main-memory write may change a byte the CRTC is about to fetch.
@@ -355,8 +351,19 @@ impl Slot {
     }
 }
 
-/// Port C of the PIO, as the sub CPU sees it.
-const SUB_PIO_STATUS: u8 = 0xfe;
+/// Whether this cycle of the sub CPU reads the FDC status or acknowledges its
+/// interrupt. Both see the same state until the FDC's next event.
+fn is_stable_fdc_access(cycle: BusCycle) -> bool {
+    matches!(cycle, BusCycle::InterruptAcknowledge)
+        || matches!(cycle, BusCycle::IoRead(port) if port as u8 == 0xfa)
+}
+
+/// Port C of the PIO, for both CPUs.
+const PIO_STATUS: u8 = 0xfe;
+
+fn reads_pio_status(cycle: BusCycle) -> bool {
+    matches!(cycle, BusCycle::IoRead(port) if port as u8 == PIO_STATUS)
+}
 
 const CRTC_PARAMETER: u8 = 0x50;
 
@@ -364,31 +371,71 @@ const CRTC_PARAMETER: u8 = 0x50;
 /// about 5 ms. It affects only the speed.
 const PIO_QUIET_TICKS: u64 = 40_000;
 
-/// How `Slot::run_ahead` treats port reads.
+/// How `Slot::run_ahead` treats port accesses.
 #[derive(Clone, Copy)]
 struct Ahead {
-    /// Port reads can apply a pending disk change, so they are not run ahead.
+    /// Port accesses can apply a pending disk change, so they are not run
+    /// ahead.
     track_drives: bool,
-    polls: Polls,
+    pio: PioAhead,
 }
 
-/// Which reads of the PIO status the sub CPU may run ahead.
+impl Ahead {
+    /// Whether a port cycle can precede the devices' catch-up.
+    fn allows_port<M: Media>(
+        self,
+        bus: &Bus<M>,
+        side: Cpu,
+        cycle: BusCycle,
+        completes_at: u64,
+    ) -> bool {
+        if self.track_drives {
+            return false;
+        }
+        if bus.is_pio(cycle) {
+            return self.pio.allows(cycle, completes_at);
+        }
+        match (side, cycle) {
+            (Cpu::Main, BusCycle::IoRead(port)) if bus.is_stable_status(port) => true,
+            (Cpu::Main, _) => bus.is_private_port(cycle),
+            // `Speculation` cannot take an acknowledge back.
+            (Cpu::Sub, BusCycle::InterruptAcknowledge) => self.pio != PioAhead::Speculative,
+            (Cpu::Sub, _) => is_stable_fdc_access(cycle),
+        }
+    }
+}
+
+/// Which accesses to the PIO a CPU may run ahead. Times are its own T-states.
 #[derive(Clone, Copy, PartialEq)]
-enum Polls {
+enum PioAhead {
     None,
-    /// Those that complete before this T-state, when the main CPU may next
+    /// Those that complete before this time, when the other CPU may next
     /// access the PIO.
     Before(u64),
-    /// All, but no memory writes, so that `Speculation` can take the run back.
+    /// Status reads until then. The other CPU has already read the status
+    /// ahead of this CPU's other accesses.
+    PollsBefore(u64),
+    /// All status reads, but nothing with an effect, so that `Speculation` can
+    /// take the run back.
     Speculative,
 }
 
-impl Polls {
-    fn allow(self, completes_at: u64) -> bool {
+impl PioAhead {
+    fn allows(self, cycle: BusCycle, completes_at: u64) -> bool {
         match self {
             Self::None => false,
             Self::Before(until) => completes_at < until,
-            Self::Speculative => true,
+            Self::PollsBefore(until) => completes_at < until && reads_pio_status(cycle),
+            Self::Speculative => reads_pio_status(cycle),
+        }
+    }
+
+    /// The end of the time in which only this CPU can change the PIO status.
+    fn until(self, window: Window) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::Before(until) | Self::PollsBefore(until) => Some(until),
+            Self::Speculative => Some(window.end),
         }
     }
 }
@@ -448,12 +495,6 @@ impl Window {
     fn tick(self, t_state: u64) -> GuestTick {
         GuestTick::new(self.origin.value() + t_state * self.ratio)
     }
-}
-
-/// Whether a port cycle of the main CPU can precede the devices' catch-up.
-fn main_port_runs_ahead<M: Media>(bus: &Bus<M>, cycle: BusCycle) -> bool {
-    matches!(cycle, BusCycle::IoRead(port) if bus.is_stable_status(port))
-        || bus.is_private_port(cycle)
 }
 
 /// `Bus::plain_ram` while one CPU runs ahead, empty if the cycles need more
@@ -533,11 +574,21 @@ impl<M: Media> InPlace<'_, M> {
             self.idle.as_deref_mut(),
         );
         self.visited.observe(request.cycle(), response);
-        if matches!(request.cycle(), BusCycle::IoWrite { .. }) {
+        if let BusCycle::IoRead(_) | BusCycle::IoWrite { .. } = request.cycle() {
+            self.accessed_port(request);
+        }
+        response
+    }
+
+    fn accessed_port(&mut self, request: BusRequest) {
+        if self.bus.is_pio(request.cycle()) {
+            if let Some(idle) = &mut self.idle {
+                idle.pio_at = Some(request.completes_at());
+            }
+        } else if matches!(request.cycle(), BusCycle::IoWrite { .. }) {
             // The write may have mapped other memory.
             self.plain = PlainRam::of(self.bus, self.side, self.visited);
         }
-        response
     }
 
     /// The usual cases of `perform`: internal cycles, and ordinary RAM of the
@@ -581,7 +632,7 @@ impl<M: Media> InPlace<'_, M> {
             BusResponse::Read(*byte)
         };
         if let Some(idle) = watching {
-            idle.observe(cycle, response, false);
+            idle.observe_plain(cycle, response);
         }
         Some((response, end))
     }
@@ -622,27 +673,22 @@ impl<M: Media> InPlace<'_, M> {
         let mut end = first;
         match cycle {
             BusCycle::Internal => {}
-            BusCycle::IoRead(port)
-                if (self.side == Cpu::Sub
-                    && !(port as u8 == SUB_PIO_STATUS && self.mode.polls.allow(first)))
-                    || (self.side == Cpu::Main
-                        && (self.mode.track_drives || !main_port_runs_ahead(self.bus, cycle))) =>
-            {
-                return None;
+            BusCycle::IoRead(_) | BusCycle::IoWrite { .. } => {
+                if self.side == Cpu::Main {
+                    end = first.max(self.window.bus_free);
+                    if end >= self.window.end {
+                        return None;
+                    }
+                }
+                if !self.mode.allows_port(self.bus, self.side, cycle, end) {
+                    return None;
+                }
+                if end != first {
+                    self.visit(first);
+                }
             }
-            BusCycle::IoWrite { .. }
-                if self.side == Cpu::Sub
-                    || self.mode.track_drives
-                    || !self.bus.is_private_port(cycle) =>
-            {
-                return None;
-            }
-            BusCycle::MemoryWrite { .. } if self.mode.polls == Polls::Speculative => return None,
-            BusCycle::OpcodeFetch(_)
-            | BusCycle::MemoryRead(_)
-            | BusCycle::MemoryWrite { .. }
-            | BusCycle::IoRead(_)
-            | BusCycle::IoWrite { .. } => {
+            BusCycle::MemoryWrite { .. } if self.mode.pio == PioAhead::Speculative => return None,
+            BusCycle::OpcodeFetch(_) | BusCycle::MemoryRead(_) | BusCycle::MemoryWrite { .. } => {
                 if self.side == Cpu::Main {
                     let waited = first.saturating_add(self.bus.wait(cycle));
                     end = waited.max(self.window.bus_free);
@@ -680,12 +726,22 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
         // The devices may have changed since an earlier pass read them.
         let bus = &mut *self.bus;
         let unchanged = idle.inputs().iter().all(|&(port, value)| {
+            if port == PIO_STATUS {
+                return bus.main_pio_status() == Some(value);
+            }
             let port = u16::from(port);
             bus.is_stable_status(port) && bus.read_main_port(port) == value
         });
+        let polls = idle.pio_polls;
+        let end = if polls == 0 {
+            self.window.end
+        } else {
+            let until = self.mode.pio.until(self.window).unwrap_or(0);
+            until.min(self.window.end)
+        };
         let start = point.t_states();
         let period = start - previous.t_states();
-        let room = u32::try_from(self.window.end - 1 - start).unwrap_or(u32::MAX);
+        let room = u32::try_from(end.saturating_sub(1).saturating_sub(start)).unwrap_or(u32::MAX);
         let count = u32::try_from(period).map_or(0, |period| room / period);
         if !unchanged || count == 0 {
             idle.watch(point);
@@ -694,6 +750,12 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
         // The other history does not count the skipped passes.
         self.visited.poll = None;
         let skip = point.skip(&previous, count);
+        if polls != 0 {
+            idle.pio_at = Some(point.t_states());
+            if polls & count & 1 != 0 {
+                bus.flip_main_poll_boundary();
+            }
+        }
         idle.watch(point);
         Some(skip)
     }
@@ -723,6 +785,10 @@ struct IdleLoop {
     /// Distinct port reads since `watched`.
     inputs: [(u8, u8); Self::MAX_INPUTS],
     input_count: usize,
+    /// Reads of the PIO status since `watched`.
+    pio_polls: u32,
+    /// The latest access to the PIO that ran ahead, in T-states.
+    pio_at: Option<u64>,
 }
 
 impl IdleLoop {
@@ -740,6 +806,7 @@ impl IdleLoop {
         self.watched = Some(point);
         self.seen = 0;
         self.input_count = 0;
+        self.pio_polls = 0;
     }
 
     fn inputs(&self) -> &[(u8, u8)] {
@@ -756,6 +823,18 @@ impl IdleLoop {
             }
         }
         repeated
+    }
+
+    /// Like `observe`, for a memory read whose WAIT stays as it is.
+    #[inline]
+    fn observe_plain(&mut self, cycle: BusCycle, response: BusResponse) {
+        // C000h and above can be plain RAM too.
+        let cycle = match cycle {
+            BusCycle::OpcodeFetch(_) => BusCycle::OpcodeFetch(0),
+            BusCycle::MemoryRead(_) => BusCycle::MemoryRead(0),
+            other => other,
+        };
+        self.observe(cycle, response, false);
     }
 
     /// `unchanged` marks a write that left memory as it was.
@@ -775,7 +854,10 @@ impl IdleLoop {
                 _,
             ) => {}
             (BusCycle::MemoryWrite { address, .. }, _) if unchanged && address < 0xc000 => {}
-            (BusCycle::IoRead(port), BusResponse::Read(value)) if is_status_port(port) => {
+            (BusCycle::IoRead(port), BusResponse::Read(value))
+                if is_status_port(port) || port as u8 == PIO_STATUS =>
+            {
+                self.pio_polls += u32::from(port as u8 == PIO_STATUS);
                 let input = (port as u8, value);
                 if self.inputs().contains(&input) {
                 } else if let Some(slot) = self.inputs.get_mut(self.input_count) {
@@ -812,7 +894,7 @@ fn perform_watched<M: Media>(
 
 /// Commits a cycle's effect on the bus. `instruction_started_at` times the
 /// sub CPU's FDC data reads within the instruction.
-#[inline]
+#[inline(never)]
 fn perform<M: Media>(
     bus: &mut Bus<M>,
     side: Cpu,
@@ -998,6 +1080,37 @@ impl Visited {
     }
 }
 
+/// Runs the sub CPU ahead together with the FDC, which nothing else observes.
+/// Each event of the FDC precedes a cycle that completes at the same time.
+#[inline(never)]
+fn run_disk_ahead<M: Media>(
+    slot: &mut Slot,
+    cpu: &mut Z80,
+    bus: &mut Bus<M>,
+    visited: &mut Visited,
+    origin: GuestTick,
+    horizon: GuestTick,
+    mode: Ahead,
+) -> Result<(), RunError> {
+    loop {
+        let event = bus.fdc_event_at();
+        let window = Window::new(origin, 2, horizon.min(event), bus.dma_hold_until);
+        slot.run_ahead(cpu, bus, Cpu::Sub, window, visited, None, mode)?;
+        if mode.track_drives {
+            return Ok(());
+        }
+        let due = slot.due_at(origin, 2)?;
+        if event < horizon && event <= due {
+            bus.run_fdc_to(event)?;
+        } else if due < horizon && slot.touches_devices() && !slot.accesses_pio(bus) {
+            bus.run_fdc_to(due)?;
+            slot.commit(cpu, bus, Cpu::Sub, 2, due, None)?;
+        } else {
+            return Ok(());
+        }
+    }
+}
+
 #[derive(bincode::Encode, bincode::Decode, Debug, Default)]
 pub(crate) struct Scheduler {
     pub(crate) origin: GuestTick,
@@ -1099,13 +1212,15 @@ impl<M: Media> Machine<M> {
         };
         let scheduler = &mut self.scheduler;
         let bus = &mut self.bus;
-        let mut deadlines = bus.deadlines();
         // Stepping one instruction must leave the other CPU where the
         // interleaved loop would, so it never runs ahead.
         // Watches stop after the writing instruction, so the main CPU must
         // not have run past it. Run-ahead does not change results.
         let watching = bus.watches.armed();
         let run_ahead = !matches!(stop, Stop::Instruction(_)) && !watching;
+        // `run_disk_ahead` advances the FDC then, except while a disk change is
+        // pending.
+        let mut deadlines = bus.deadlines(run_ahead);
         let mut idle = IdleLoop::default();
         let mut speculation: Option<Speculation> = None;
         // During a transfer the main CPU keeps accessing the PIO, so running
@@ -1113,7 +1228,14 @@ impl<M: Media> Machine<M> {
         let mut speculate_from = *now;
         loop {
             if run_ahead {
-                let horizon = deadlines.boundary.min(deadlines.input_change).min(limit);
+                let track_drives = deadlines.track_drives;
+                let mut sub_horizon = deadlines.boundary.min(limit);
+                let horizon = sub_horizon.min(deadlines.input_change);
+                // The sub CPU does not see the main CPU's input change, but it
+                // is a step that can apply a disk change.
+                if track_drives {
+                    sub_horizon = horizon;
+                }
                 // The main CPU cannot have changed what the sub CPU read by now.
                 if speculation.as_ref().is_some_and(|s| s.until <= *now) {
                     speculation = None;
@@ -1123,66 +1245,60 @@ impl<M: Media> Machine<M> {
                 let origin = scheduler.origin;
                 let window = |ratio| Window::new(origin, ratio, horizon, bus.dma_hold_until);
                 let (main_window, sub_window) = (window(main_ratio), window(2));
-                let mode = |polls| Ahead {
-                    track_drives: deadlines.track_drives,
-                    polls,
+                // While a disk change is pending, each access can apply it.
+                let mode = |pio| Ahead {
+                    track_drives,
+                    pio: if track_drives { PioAhead::None } else { pio },
                 };
-                // While a disk change is pending, each poll can apply it.
-                let exact = |until| {
-                    mode(if deadlines.track_drives {
-                        Polls::None
-                    } else {
-                        Polls::Before(sub_window.t_state(until))
-                    })
-                };
-                let mut ahead = Ok(());
-                if let Some(sub) = &mut self.sub {
-                    scheduler.sub_visited.track(deadlines.track_drives);
-                    ahead = (|| {
-                        let access = scheduler.main.disturbs_sub_at(origin, main_ratio)?;
+                let ahead = (|| {
+                    if let Some(sub) = &mut self.sub {
+                        scheduler.sub_visited.track(track_drives);
                         if speculation.is_none() {
+                            let pio = if scheduler.main.pending.is_some() {
+                                let main = scheduler.main.due_at(origin, main_ratio)?;
+                                PioAhead::Before(sub_window.t_state(main))
+                            } else {
+                                PioAhead::None
+                            };
+                            run_disk_ahead(
+                                &mut scheduler.sub,
+                                sub,
+                                bus,
+                                &mut scheduler.sub_visited,
+                                origin,
+                                sub_horizon,
+                                mode(pio),
+                            )?;
+                        }
+                        if speculation.is_none()
+                            && scheduler.sub.polls_pio()
+                            && *now >= speculate_from
+                            && !track_drives
+                            && !scheduler.main.accesses_pio(bus)
+                            && !scheduler.main.disturbs_sub(bus)
+                            && let until = bus.sub_quiet_until().min(limit)
+                            && scheduler.sub.due_at(origin, 2)? < until
+                        {
+                            speculation = Some(Speculation {
+                                cpu: sub.clone(),
+                                slot: scheduler.sub,
+                                poll_boundary: bus.sub_poll_boundary(),
+                                until,
+                            });
                             scheduler.sub.run_ahead(
                                 sub,
                                 bus,
                                 Cpu::Sub,
-                                sub_window,
+                                Window::new(origin, 2, until, bus.dma_hold_until),
                                 &mut scheduler.sub_visited,
                                 None,
-                                access.map_or(mode(Polls::None), exact),
+                                mode(PioAhead::Speculative),
                             )?;
                         }
-                        if access.is_some()
-                            || *now < speculate_from
-                            || deadlines.track_drives
-                            || speculation.is_some()
-                            || !scheduler.sub.polls_pio()
-                        {
-                            return Ok(());
-                        }
-                        let until = bus.sub_quiet_until().min(limit).max(horizon);
-                        if scheduler.sub.due_at(origin, 2)? >= until {
-                            return Ok(());
-                        }
-                        speculation = Some(Speculation {
-                            cpu: sub.clone(),
-                            slot: scheduler.sub,
-                            poll_boundary: bus.sub_poll_boundary(),
-                            until,
-                        });
-                        scheduler.sub.run_ahead(
-                            sub,
-                            bus,
-                            Cpu::Sub,
-                            Window::new(origin, 2, until, bus.dma_hold_until),
-                            &mut scheduler.sub_visited,
-                            None,
-                            mode(Polls::Speculative),
-                        )
-                    })();
-                }
-                let ahead = ahead
-                    .and_then(|()| {
-                        scheduler.main_visited.track(deadlines.track_drives);
+                    }
+                    scheduler.main_visited.track(track_drives);
+                    loop {
+                        let until = main_window.t_state(scheduler.sub.due_at(origin, 2)?);
                         scheduler.main.run_ahead(
                             &mut self.main,
                             bus,
@@ -1190,36 +1306,54 @@ impl<M: Media> Machine<M> {
                             main_window,
                             &mut scheduler.main_visited,
                             // A skipped loop would leave no steps.
-                            (!deadlines.track_drives).then_some(&mut idle),
-                            mode(Polls::None),
-                        )
-                    })
-                    .and_then(|()| {
+                            (!track_drives).then_some(&mut idle),
+                            mode(if speculation.is_some() {
+                                PioAhead::PollsBefore(until)
+                            } else {
+                                PioAhead::Before(until)
+                            }),
+                        )?;
                         let Some(sub) = &mut self.sub else {
                             return Ok(());
                         };
-                        let access = scheduler.main.disturbs_sub_at(origin, main_ratio)?;
-                        if let Some(at) = access {
+                        let main_due = scheduler.main.due_at(origin, main_ratio)?;
+                        let accessed = if scheduler.main.accesses_pio(bus) {
+                            Some(main_due)
+                        } else {
+                            idle.pio_at.map(|t| main_window.tick(t))
+                        };
+                        idle.pio_at = None;
+                        if let Some(at) = accessed {
                             speculate_from = GuestTick::new(at.value() + PIO_QUIET_TICKS);
-                            if let Some(early) = speculation.take_if(|s| at < s.until) {
-                                early.take_back(sub, &mut scheduler.sub, bus);
-                            }
                         }
-                        if speculation.is_none() && scheduler.sub.polls_pio() {
-                            // The main CPU leaves the PIO alone until then.
-                            let until = scheduler.main.due_at(origin, main_ratio)?;
-                            scheduler.sub.run_ahead(
-                                sub,
-                                bus,
-                                Cpu::Sub,
-                                sub_window,
-                                &mut scheduler.sub_visited,
-                                None,
-                                exact(until),
-                            )?;
+                        if scheduler.main.disturbs_sub(bus)
+                            && let Some(early) = speculation.take_if(|s| main_due < s.until)
+                        {
+                            early.take_back(sub, &mut scheduler.sub, bus);
                         }
-                        Ok(())
-                    });
+                        // Each pass commits an access, or this returns.
+                        if speculation.is_some()
+                            || track_drives
+                            || !scheduler.sub.accesses_pio(bus)
+                            || scheduler.sub.due_at(origin, 2)? >= main_due.min(sub_horizon)
+                        {
+                            return Ok(());
+                        }
+                        // The main CPU leaves the PIO alone until then.
+                        run_disk_ahead(
+                            &mut scheduler.sub,
+                            sub,
+                            bus,
+                            &mut scheduler.sub_visited,
+                            origin,
+                            sub_horizon,
+                            mode(PioAhead::Before(sub_window.t_state(main_due))),
+                        )?;
+                        if !scheduler.main.accesses_pio(bus) {
+                            return Ok(());
+                        }
+                    }
+                })();
                 if let Err(error) = ahead {
                     // Report the devices at the latest time a CPU reached.
                     let reached = |cpu: &Z80, ratio| {
@@ -1249,7 +1383,13 @@ impl<M: Media> Machine<M> {
             }
             let main = scheduler.main.due_at(scheduler.origin, main_ratio)?;
             let sub = scheduler.sub.due_at(scheduler.origin, 2)?;
-            let next = main.min(sub).min(deadlines.boundary).min(limit);
+            // Speculation ends no later than the FDC's next event.
+            let sub_until = speculation.as_ref().map_or(limit, |s| s.until);
+            let next = main
+                .min(sub)
+                .min(deadlines.boundary)
+                .min(sub_until)
+                .min(limit);
             if next < *now {
                 return Err(RunError::Clock);
             }
@@ -1275,8 +1415,8 @@ impl<M: Media> Machine<M> {
                 // Each DMA transfer is a step that can apply a disk change.
                 || (dma_write && deadlines.track_drives)
                 || next >= deadlines.input_change
-                || (main_io && !scheduler.main.polls_status(Cpu::Main, bus))
-                || (sub_io && !scheduler.sub.polls_status(Cpu::Sub, bus))
+                || (main_io && !scheduler.main.ignores_time(Cpu::Main, bus))
+                || (sub_io && !scheduler.sub.ignores_time(Cpu::Sub, bus))
                 || ((main_io || sub_io) && (!run_ahead || next == limit));
             if catch_up {
                 // The scheduler already limited this step to the first device
@@ -1302,12 +1442,17 @@ impl<M: Media> Machine<M> {
                 // A pending media change can take effect even on a status poll.
                 bus.handle_idle_drives(*step_start);
             }
+            if !catch_up && sub == next && run_ahead && !deadlines.track_drives {
+                bus.run_fdc_to(next)?;
+            }
 
             // Peripherals advance first. Main PIO commits before sub PIO on a tie.
             let same_input_change =
                 next < deadlines.input_change && !(main_io && scheduler.main.moves_input_change());
             let polled = if main_io
                 && !catch_up
+                // `idle` recognizes the loops that wait for the sub CPU.
+                && !(run_ahead && !deadlines.track_drives && scheduler.main.accesses_pio(bus))
                 // EI invalidates the history. RETN can restore IFF1 from IFF2.
                 && ((!self.main.iff1 && !self.main.iff2) || bus.irq.selected().is_none())
                 && next >= bus.dma_hold_until
@@ -1351,9 +1496,9 @@ impl<M: Media> Machine<M> {
             if catch_up {
                 // A port access may have rescheduled a device.
                 deadlines = if same_input_change {
-                    bus.next_boundary(deadlines)
+                    bus.next_boundary(deadlines, run_ahead)
                 } else {
-                    bus.deadlines()
+                    bus.deadlines(run_ahead)
                 };
             }
             if watching && let Some(hit) = &mut bus.watches.hit {

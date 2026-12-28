@@ -51,6 +51,31 @@ pub(crate) struct Deadlines {
     pub(crate) input_change: GuestTick,
 }
 
+/// How far the FDC is ahead of `Bus::tick`. Runs end with it at zero, so state
+/// files leave it out.
+#[derive(Debug, Default)]
+struct FdcLead(u64);
+
+impl bincode::Encode for FdcLead {
+    fn encode<E: bincode::enc::Encoder>(
+        &self,
+        _: &mut E,
+    ) -> Result<(), bincode::error::EncodeError> {
+        debug_assert_eq!(self.0, 0);
+        Ok(())
+    }
+}
+
+impl<Context> bincode::Decode<Context> for FdcLead {
+    fn decode<D: bincode::de::Decoder<Context = Context>>(
+        _: &mut D,
+    ) -> Result<Self, bincode::error::DecodeError> {
+        Ok(Self::default())
+    }
+}
+
+bincode::impl_borrow_decode!(FdcLead);
+
 #[derive(bincode::Encode, bincode::Decode, Debug)]
 pub(crate) struct Bus<M> {
     pub(crate) media: M,
@@ -87,6 +112,7 @@ pub(crate) struct Bus<M> {
     compat: CompatDisk,
     clock_600: ClockRatio,
     sub_clock: ClockRatio,
+    fdc_lead: FdcLead,
     dma_next: Option<GuestTick>,
     port10: u8,
     pub(crate) port30: u8,
@@ -170,6 +196,7 @@ impl<M: Media> Bus<M> {
             compat: CompatDisk::default(),
             clock_600: ClockRatio::new(600, SECOND),
             sub_clock: BASE_RATIO,
+            fdc_lead: FdcLead::default(),
             tick: GuestTick::default(),
             disk_activity: [None; 2],
             audio_origin: GuestTick::default(),
@@ -854,8 +881,9 @@ impl<M: Media> Bus<M> {
     }
 
     /// Deadlines computed from the devices' own tick. They stay valid until
-    /// the devices advance or a port access changes their state.
-    pub(crate) fn deadlines(&self) -> Deadlines {
+    /// the devices advance or a port access changes their state. With
+    /// `fdc_apart`, the caller advances the FDC with the sub CPU.
+    pub(crate) fn deadlines(&self, fdc_apart: bool) -> Deadlines {
         let after = |ticks: Option<u64>| {
             ticks
                 .and_then(|ticks| self.tick.checked_advance(ticks))
@@ -864,7 +892,7 @@ impl<M: Media> Bus<M> {
         let track_drives = self.media.needs_idle_notification();
         Deadlines {
             track_drives,
-            boundary: after(Some(self.device_delta(track_drives))),
+            boundary: after(Some(self.device_delta(track_drives, fdc_apart))),
             input_change: after(self.opna.ticks_until_flag_change()).min(after(
                 self.rtc.as_ref().and_then(Rtc::ticks_until_data_out_change),
             )),
@@ -874,21 +902,38 @@ impl<M: Media> Bus<M> {
     /// The deadlines after a catch-up that neither reached `previous`'s
     /// `input_change` nor accessed the sound chip or the calendar, so time has
     /// not moved it. Computing it takes a wide division.
-    pub(crate) fn next_boundary(&self, previous: Deadlines) -> Deadlines {
-        debug_assert!(previous.input_change <= self.deadlines().input_change);
+    pub(crate) fn next_boundary(&self, previous: Deadlines, fdc_apart: bool) -> Deadlines {
+        debug_assert!(previous.input_change <= self.deadlines(fdc_apart).input_change);
         let track_drives = self.media.needs_idle_notification();
         Deadlines {
             track_drives,
             boundary: self
                 .tick
-                .checked_advance(self.device_delta(track_drives))
+                .checked_advance(self.device_delta(track_drives, fdc_apart))
                 .unwrap_or(GuestTick::new(u64::MAX)),
             input_change: previous.input_change,
         }
     }
 
-    /// The disk CPU's port FEh, if only the main CPU's own accesses to the PIO
-    /// can change it.
+    /// Whether this cycle accesses the PIO between the CPUs. Only such cycles
+    /// see or change its state, which does not depend on time.
+    pub(crate) fn is_pio(&self, cycle: BusCycle) -> bool {
+        matches!(cycle, BusCycle::IoRead(port) | BusCycle::IoWrite { port, .. } if port as u8 >= 0xfc)
+            && self.disk_route == DiskRoute::SubCpu
+    }
+
+    /// The main CPU's port FEh, which only accesses to the PIO change.
+    pub(crate) fn main_pio_status(&self) -> Option<u8> {
+        (self.disk_route == DiskRoute::SubCpu).then(|| self.pio.status(Side::Main))
+    }
+
+    /// Counts an odd number of the main CPU's reads of `main_pio_status`.
+    pub(crate) fn flip_main_poll_boundary(&mut self) {
+        let next = !self.pio.at_poll_boundary(Side::Main);
+        self.pio.set_poll_boundary(Side::Main, next);
+    }
+
+    /// The disk CPU's port FEh, which only accesses to the PIO change.
     pub(crate) fn sub_pio_status(&self) -> u8 {
         self.pio.status(Side::Sub)
     }
@@ -902,7 +947,40 @@ impl<M: Media> Bus<M> {
     }
 
     fn next_device_delta(&self) -> u64 {
-        self.device_delta(self.media.needs_idle_notification())
+        self.device_delta(self.media.needs_idle_notification(), false)
+    }
+
+    /// The FDC's next event.
+    pub(crate) fn fdc_event_at(&self) -> GuestTick {
+        self.tick
+            .checked_advance(self.fdc_delta())
+            .unwrap_or(GuestTick::new(u64::MAX))
+    }
+
+    /// Advances the FDC alone, not past its next event. Only the sub CPU's
+    /// ports and interrupt observe it, unless a disk change is pending.
+    pub(crate) fn run_fdc_to(&mut self, at: GuestTick) -> Result<(), ClockOverflow> {
+        debug_assert!(at <= self.fdc_event_at());
+        let ticks = at
+            .value()
+            .saturating_sub(self.tick.value() + self.fdc_lead.0);
+        self.fdc_lead.0 += ticks;
+        self.advance_fdc(ticks, at)
+    }
+
+    fn advance_fdc(&mut self, ticks: u64, at: GuestTick) -> Result<(), ClockOverflow> {
+        if ticks == 0 {
+            return Ok(());
+        }
+        // A busy drive stays so until a port access or the end of this step.
+        for unit in 0..2 {
+            if self.drive_busy(unit) {
+                self.disk_activity[usize::from(unit)] = Some(at);
+            }
+        }
+        self.fdc
+            .advance(self.sub_clock.advance(ticks).ok_or(ClockOverflow)?);
+        Ok(())
     }
 
     fn fdc_delta(&self) -> u64 {
@@ -910,7 +988,7 @@ impl<M: Media> Bus<M> {
             .cycles_until_event()
             .and_then(|cycles| cycles.checked_mul(2))
             .map_or(u64::MAX, |cycles| {
-                cycles.saturating_sub(self.sub_clock.remainder()).max(1)
+                cycles.saturating_sub(self.sub_clock.remainder()).max(1) + self.fdc_lead.0
             })
     }
 
@@ -922,7 +1000,7 @@ impl<M: Media> Bus<M> {
             .unwrap_or(self.tick)
     }
 
-    fn device_delta(&self, track_drives: bool) -> u64 {
+    fn device_delta(&self, track_drives: bool, fdc_apart: bool) -> u64 {
         // Keep individual DMA boundaries while a disk change waits for a step.
         let dma = match self.dma_next {
             Some(deadline) if track_drives => {
@@ -937,7 +1015,11 @@ impl<M: Media> Bus<M> {
         self.crtc
             .ticks_until_scanline()
             .min(dma)
-            .min(self.fdc_delta())
+            .min(if fdc_apart && !track_drives {
+                u64::MAX
+            } else {
+                self.fdc_delta()
+            })
             .min(u64::from(periodic))
     }
 
@@ -966,14 +1048,9 @@ impl<M: Media> Bus<M> {
         if self.clock_600.advance(step).ok_or(ClockOverflow)? != 0 {
             self.irq.request(Source::PeriodicClock);
         }
-        // A busy drive stays so until a port access or the end of this step.
-        for unit in 0..2 {
-            if self.drive_busy(unit) {
-                self.disk_activity[usize::from(unit)] = Some(tick);
-            }
-        }
-        self.fdc
-            .advance(self.sub_clock.advance(step).ok_or(ClockOverflow)?);
+        let lead = self.fdc_lead.0.min(step);
+        self.fdc_lead.0 -= lead;
+        self.advance_fdc(step - lead, tick)?;
         self.handle_idle_drives(idle_at);
         self.tick = tick;
         // The scanline sees all earlier bytes, but a transfer on the

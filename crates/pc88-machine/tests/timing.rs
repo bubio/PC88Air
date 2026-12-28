@@ -1,6 +1,6 @@
 use pc88_machine::{
     BasicMode, Cpu, CpuClock, EmptyMedia, GuestTick, Machine, MachineProfile, Media, MediaError,
-    MemoryRegion, RomSet, Sector, SectorId, Track, WatchSpace, WriteWatch,
+    MemoryRegion, Registers, RomSet, Sector, SectorId, Track, WatchSpace, WriteWatch,
 };
 
 fn new(main: &[u8], sub: &[u8], clock: CpuClock) -> Machine {
@@ -725,8 +725,13 @@ impl Media for IdleLog {
 
 #[test]
 fn a_pending_disk_change_sees_the_same_steps_as_without_run_ahead() {
-    let programs: [&[u8]; 4] = [
-        &[0x23, 0x7c, 0xb5, 0x18, 0xfb],          // a loop without ports
+    let programs: [&[u8]; 5] = [
+        // Timer A changes its flag every 64 periods, and the loop resets it.
+        &[
+            0x3e, 0x24, 0xd3, 0x44, 0x3e, 0xf0, 0xd3, 0x45, 0x3e, 0x27, 0xd3, 0x44, 0x3e, 0x15,
+            0xd3, 0x45, 0x06, 0x80, 0x10, 0xfe, 0x18, 0xf6,
+        ],
+        &[0x23, 0x7c, 0xb5, 0x18, 0xfb], // a loop without ports
         &[0xdb, 3, 0xcb, 0x57, 0x20, 0xfa, 0x76], // a keyboard poll, which is skipped
         &[
             0x31, 0x00, 0x91, 0xcd, 0x10, 0x00, 0x18, 0xfb, 0, 0, 0, 0, 0, 0, 0, 0, //
@@ -846,6 +851,219 @@ fn a_polling_sub_cpu_stops_with_shortened_frames_and_wakes_at_fdc_interrupts() {
             let woken = expected.iter().any(|frame| frame.1.de >> 8 != 0);
             assert_eq!(woken, sub == SEEK, "{clock:?} {delay}");
             assert!(frames(true) == expected, "{clock:?} {delay} {sub:02X?}");
+        }
+    }
+}
+
+/// One track of 16 sectors of 256 bytes.
+#[derive(Debug)]
+struct OneTrack([u8; 256]);
+
+impl Media for OneTrack {
+    fn ready(&self, unit: u8) -> bool {
+        unit == 0
+    }
+    fn write_protected(&self, _: u8) -> bool {
+        false
+    }
+    fn sector_count(&self, _: Track) -> usize {
+        16
+    }
+    fn sector(&self, track: Track, slot: usize) -> Option<Sector<'_>> {
+        Some(Sector {
+            id: [track.cylinder, track.head, slot as u8 + 1, 1].into(),
+            bytes: &self.0,
+            deleted: false,
+            status: 0,
+        })
+    }
+    fn write_sector(&mut self, _: Track, _: usize, _: &[u8], _: bool) -> Result<(), MediaError> {
+        Err(MediaError::WriteProtected)
+    }
+    fn format_track(&mut self, _: Track, _: &[SectorId], _: u8) -> Result<(), MediaError> {
+        Err(MediaError::WriteProtected)
+    }
+    fn needs_idle_notification(&self) -> bool {
+        false
+    }
+}
+
+/// How far both CPUs are after each frame, and at the end the PIO's record of
+/// status reads, which state files hold.
+#[derive(Debug, PartialEq)]
+struct Progress {
+    frames: Vec<[(Registers, u64); 2]>,
+    drive_active: bool,
+    poll_boundaries: Vec<bool>,
+}
+
+impl Progress {
+    /// Runs a machine whose CPUs run ahead, or step together.
+    fn of(machine: &mut Machine<OneTrack>, frames: usize, run_ahead: bool) -> Self {
+        // A watch keeps the CPUs from running ahead.
+        let watch = WriteWatch {
+            space: WatchSpace::Region(MemoryRegion::GvramRed),
+            start: 0,
+            length: 1,
+        };
+        let watches = if run_ahead { &[][..] } else { &[watch] };
+        let frames = (0..frames)
+            .map(|_| {
+                let hit = machine.run_frames_watched(1, watches, |_| {}).unwrap();
+                assert!(hit.is_none());
+                [machine.main_cpu(), machine.sub_cpu().unwrap()]
+                    .map(|cpu| (cpu.registers, cpu.t_states()))
+            })
+            .collect();
+        let state = format!("{machine:?}");
+        Self {
+            frames,
+            drive_active: machine.drive_activity(0),
+            poll_boundaries: state
+                .match_indices("next_poll_boundary: ")
+                .map(|(at, name)| state[at + name.len()..].starts_with("true"))
+                .collect(),
+        }
+    }
+}
+
+/// PIO inputs, then READ DATA of sectors 1 to 16 of drive `unit`, whose bytes
+/// are at 0040h, and `rest`.
+fn reading(unit: u8, rest: &[u8]) -> Vec<u8> {
+    let mut code = vec![
+        0x3e, 0x9b, 0xd3, 0xff, 0x21, 0x40, 0x00, 0x01, 0xfb, 0x09, //
+        0xdb, 0xfa, 0x07, 0x30, 0xfb, 0xed, 0xa3, 0x20, 0xf7,
+    ];
+    code.extend(rest);
+    code.resize(0x40, 0);
+    code.extend([0x46, unit, 0, 0, 1, 1, 16, 0x0e, 0xff]);
+    code
+}
+
+/// While it polls the PIO, the sub CPU runs ahead to the FDC's next event, but
+/// not past an acknowledge, which could not be taken back.
+#[test]
+fn a_polling_sub_cpu_meets_fdc_events_and_interrupts_on_the_same_cycle() {
+    // Main: change port C every 5 ms or so, or only halt.
+    let writes = |delay: u8| {
+        vec![
+            0x3e, 0x9b, 0xd3, 0xff, 0x01, delay, 0x07, 0x0b, 0x78, 0xb1, 0x20, 0xfb, //
+            0x14, 0x7a, 0xd3, 0xfe, 0x18, 0xf2,
+        ]
+    };
+    let halt = vec![0x3e, 0x9b, 0xd3, 0xff, 0x76];
+    let mut programs = Vec::new();
+    // Count passes of IN A,(FEh) / IN A,(FAh) until a byte is ready. Each comes
+    // a fixed time after the last read, so the padding, NOPs and LD C,n, picks
+    // the cycle it meets. 69 T-states end the status read at the same time.
+    for (nops, loads) in [(0, 0), (1, 0), (3, 0), (15, 1), (17, 0), (12, 3), (14, 2)] {
+        let mut wait = vec![0x13, 0xdb, 0xfe];
+        wait.extend([0x0e, 0x00].repeat(loads));
+        wait.resize(3 + 2 * loads + nops, 0);
+        let pad = (2 * loads + nops) as u8;
+        wait.extend([0xdb, 0xfa, 0x07, 0x30, 0xf8 - pad]);
+        wait.extend([0xdb, 0xfb, 0x80, 0x47, 0x18, 0xf2 - pad]);
+        programs.push((halt.clone(), reading(0, &wait)));
+    }
+    for delay in 0..8 {
+        // An unready drive ends the command at once. Poll the PIO, EI / HALT,
+        // read the result and start again.
+        let result = [
+            0x06, 0x30, 0x10, 0xfe, 0xdb, 0xfe, 0xdb, 0xfe, 0xdb, 0xfe, 0xdb, 0xfe, 0xdb, 0xfe,
+            0xfb, 0x76, 0x14, //
+            0xdb, 0xfa, 0xe6, 0x10, 0xca, 0x04, 0x00, 0xdb, 0xfb, 0x18, 0xf5,
+        ];
+        programs.push((writes(delay * 31), reading(1, &result)));
+    }
+    // One interrupt ends only one HALT.
+    programs.push((
+        halt,
+        reading(0, &[0xfb, 0x76, 0xfb, 0x76, 0x14, 0x18, 0xfd]),
+    ));
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for (main, sub) in &programs {
+            let progress = |run_ahead: bool| {
+                let roms = RomSet {
+                    n88: main.clone(),
+                    disk_rom: sub.clone(),
+                    ..RomSet::default()
+                };
+                let profile = MachineProfile {
+                    main_cpu_clock: clock,
+                    ..MachineProfile::default()
+                };
+                let mut machine =
+                    Machine::new(profile, BasicMode::V2, true, roms, OneTrack([0x5a; 256]));
+                Progress::of(&mut machine, 6, run_ahead)
+            };
+            assert!(progress(true) == progress(false), "{clock:?} {sub:02x?}");
+        }
+    }
+}
+
+/// The CPUs run ahead of each other between their PIO accesses, and the FDC
+/// with the sub CPU.
+#[test]
+fn loading_from_a_disk_matches_single_steps() {
+    // Ask for a byte with bit 5 of port C, wait for bit 0, and store it.
+    const RECEIVE: &[u8] = &[
+        0x7a, 0xee, 0x20, 0x57, 0xd3, 0xfe, 0xdb, 0xfe, 0xe6, 0x01, 0xbb, 0x28, 0xf9, 0x5f, 0xdb,
+        0xfc, 0x77, 0x2c,
+    ];
+    // Send READ DATA from 0040h.
+    const COMMAND: &[u8] = &[
+        0x3e, 0x91, 0xd3, 0xff, 0x11, 0x02, 0x00, 0x21, 0x40, 0x00, 0x01, 0xfb, 0x09, 0xdb, 0xfa,
+        0x07, 0x30, 0xfb, 0xed, 0xa3, 0x20, 0xf7,
+    ];
+    // EI / HALT, or a poll of the FDC status, before each byte or the result.
+    const WAITS: [&[u8]; 2] = [&[0xfb, 0x76], &[0xdb, 0xfa, 0x07, 0x30, 0xfb]];
+    // Hand on a byte when bit 1 changes. Read the result to its end.
+    const SEND: &[u8] = &[
+        0xdb, 0xfa, 0xe6, 0x20, 0x28, 0x17, 0xdb, 0xfb, 0xd3, 0xfd, 0xdb, 0xfe, 0xab, 0xe6, 0x02,
+        0x20, 0xf9, 0x7b, 0xee, 0x02, 0x5f, 0x7a, 0xee, 0x10, 0x57, 0xd3, 0xfe,
+    ];
+    const RESULT: &[u8] = &[0xdb, 0xfa, 0xe6, 0x10, 0x28, 0x04, 0xdb, 0xfb, 0x18, 0xf6];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for (wait, delay, high) in [(0, 1, false), (0, 40, true), (1, 2, true), (1, 3, false)] {
+            let mut sub = [COMMAND, WAITS[wait], SEND].concat();
+            let back = (COMMAND.len() as i32 - sub.len() as i32 - 2) as u8;
+            sub.extend([0x18, back]);
+            sub.extend(RESULT);
+            sub.extend([0xc3, 0x07, 0x00]);
+            sub.resize(0x40, 0);
+            sub.extend([0x46, 0, 0, 0, 1, 1, 2, 0x0e, 0xff]);
+            // DI / LD DE,0 / LD HL,9000h, or the same at E400h.
+            let page = if high { 0xe4 } else { 0 };
+            let mut main = vec![0xf3, 0x3e, 0x91, 0xd3, 0xff, 0x11, 0, 0, 0x21, 0, 0x90];
+            main.extend([0xc3, 0x20, page]);
+            main.resize(0x20, 0);
+            main.extend(RECEIVE);
+            main.extend([0x06, delay, 0x10, 0xfe, 0xc3, 0x20, page]);
+            let run = |run_ahead: bool| {
+                let roms = RomSet {
+                    n88: main.clone(),
+                    disk_rom: sub.clone(),
+                    ..RomSet::default()
+                };
+                let profile = MachineProfile {
+                    main_cpu_clock: clock,
+                    ..MachineProfile::default()
+                };
+                let media = OneTrack(std::array::from_fn(|i| i as u8 ^ 0xa5));
+                let mut machine = Machine::new(profile, BasicMode::V2, true, roms, media);
+                for (i, &byte) in main.iter().enumerate() {
+                    machine.write_main_memory(0xe400 + i as u16, byte);
+                }
+                let progress = Progress::of(&mut machine, 8, run_ahead);
+                let loaded = (0..256)
+                    .map(|i| machine.peek_main_memory(0x9000 + i))
+                    .collect::<Vec<_>>();
+                (progress, loaded)
+            };
+            let expected = run(false);
+            let loaded = expected.1.iter().zip(0..=255_u8);
+            assert!(loaded.into_iter().all(|(&byte, i)| byte == i ^ 0xa5));
+            assert!(run(true) == expected, "{clock:?} {wait} {delay} {high}");
         }
     }
 }
