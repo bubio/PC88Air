@@ -253,7 +253,7 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 
 | キー | 動作 |
 | --- | --- |
-| `↑`、`↓`、`Tab` | 項目を選ぶ |
+| `↑`、`↓`、`Tab` | 項目を選ぶ。押し続けると連続して動き、端まで行くと反対の端に移る |
 | `Enter` | 選んだ項目を実行する |
 | `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Auto Resumeの値を切り替える。Volumeでは音量を下げる・上げる |
 | `Esc` | パネルを閉じる |

@@ -316,6 +316,7 @@ fn render_loop(
         .frame_limit
         .map(|frames| runtime.snapshot().frame_count.saturating_add(frames));
     while !runtime.is_finished() {
+        WindowKeys::repeat_cursor_keys(controls.open);
         for event in events.poll_iter() {
             match event {
                 Event::DropBegin { window_id, .. } if window_id == id => dropped.clear(),
@@ -416,6 +417,14 @@ fn render_loop(
                     None if host_shortcut(keymod) => {}
                     None => keyboard.press(code),
                 },
+                Event::KeyDown {
+                    scancode: Some(code),
+                    repeat: true,
+                    window_id,
+                    ..
+                } if window_id == id && !closing && controls.open && controls.repeats(code) => {
+                    controls.key(code, canvas.window(), runtime);
+                }
                 Event::MouseButtonDown {
                     window_id,
                     mouse_btn: MouseButton::Left,
