@@ -237,6 +237,31 @@ fn read_id_waits_for_a_header_and_returns_the_recorded_not_physical_chrn() {
 }
 
 #[test]
+fn a_drive_is_busy_once_a_disk_command_names_its_unit() {
+    for unit in [0, 1] {
+        let mut fdc = Fdc::default();
+        let mut disk = Disk::default();
+        command(&mut fdc, &mut disk, &[0x46]);
+        assert_eq!([0, 1].map(|unit| fdc.drive_busy(unit)), [false; 2]);
+        // Bit 2 is the head, not part of the unit.
+        command(&mut fdc, &mut disk, &[4 | unit]);
+        assert_eq!(
+            [0, 1].map(|other| fdc.drive_busy(other)),
+            [unit == 0, unit == 1]
+        );
+    }
+}
+
+#[test]
+fn a_command_without_a_unit_leaves_both_drives_idle() {
+    let mut fdc = Fdc::default();
+    let mut disk = Disk::default();
+    // Specify: the second byte holds the step rate and the head unload time.
+    command(&mut fdc, &mut disk, &[0x03, 0]);
+    assert_eq!([0, 1].map(|unit| fdc.drive_busy(unit)), [false; 2]);
+}
+
+#[test]
 fn seek_completes_without_bus_traffic_and_sense_omits_the_head_bit() {
     let mut fdc = Fdc::default();
     let mut disk = Disk::default();

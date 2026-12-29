@@ -71,3 +71,10 @@ strip = "symbols"
 inherits = "release"
 strip = "none"
 debug = "line-tables-only"
+
+# Tests for scripts/test-mutants.sh. The timing tests of pc88-machine take
+# over 20 seconds without optimization; debug assertions stay on.
+[profile.mutants]
+inherits = "test"
+opt-level = 1
+debug = "none"
