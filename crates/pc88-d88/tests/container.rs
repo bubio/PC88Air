@@ -337,18 +337,97 @@ fn formatting_writes_every_sector_header_inside_its_own_image() {
 }
 
 #[test]
-fn a_format_rejects_no_sectors_and_sizes_the_length_field_cannot_hold() {
+fn a_format_rejects_a_track_without_sectors() {
     let original = two_sectors(0xa0, false);
     let mut container = D88Container::parse(original.clone()).unwrap();
-    for ids in [&[][..], &[[0, 0, 1, 1], [0, 0, 2, 9]][..]] {
-        assert_eq!(
-            container.format_track(0, 0, ids, 0xe5),
-            Err(UpdateError::InvalidTrack)
-        );
-        assert_eq!(container.bytes(), original);
+    assert_eq!(
+        container.format_track(0, 0, &[], 0xe5),
+        Err(UpdateError::InvalidTrack)
+    );
+    assert_eq!(container.bytes(), original);
+}
+
+#[test]
+fn a_format_counts_an_n_above_7_as_7() {
+    let mut container = D88Container::parse(two_sectors(0xa0, false)).unwrap();
+    let ids = [[0, 0, 1, 7], [0, 0, 2, 8], [0, 0, 3, 0xf7]];
+    container.format_track(0, 0, &ids, 0xe5).unwrap();
+    for (slot, id) in ids.iter().enumerate() {
+        assert_eq!(container.images()[0].sectors(0).unwrap()[slot].id, *id);
+        assert_eq!(container.sector_data(0, 0, slot), Some(&[0xe5; 16384][..]));
     }
-    container.format_track(0, 0, &[[0, 0, 1, 8]], 0xe5).unwrap();
-    assert_eq!(container.sector_data(0, 0, 0).unwrap().len(), 32768);
+}
+
+/// Track 0 holds an ID without data between two sectors, track 1 one sector.
+/// A second image follows.
+fn missing_data_field(n: u8) -> Vec<u8> {
+    let mut data = vec![0; HEADER_SIZE];
+    data[0x20..0x24].copy_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+    let mut sector = |id: [u8; 4], count: u8, status: u8, bytes: &[u8]| {
+        data.extend(id);
+        data.extend([count, 0, 0, 0x10, status, 1, 2, 3, 4, 5]);
+        data.extend((bytes.len() as u16).to_le_bytes());
+        data.extend(bytes);
+        data.len() as u32
+    };
+    sector([0, 0, 1, 0], 3, 0, &[0x11; 128]);
+    sector([0, 0, 2, n], 3, 0xf0, &[]);
+    let next = sector([0, 0, 3, 0], 3, 0, &[0x33; 128]);
+    let size = sector([0, 1, 1, 0], 1, 0, &[0x44; 128]);
+    data[0x24..0x28].copy_from_slice(&next.to_le_bytes());
+    data[0x1c..0x20].copy_from_slice(&size.to_le_bytes());
+    data.extend(two_sectors(0xb0, false));
+    data
+}
+
+#[test]
+fn a_write_gives_a_sector_without_data_the_size_of_its_n() {
+    for (n, size) in [(0, 128), (3, 1024), (7, 16384), (0xf7, 16384)] {
+        let original = missing_data_field(n);
+        let mut container = D88Container::parse(original).unwrap();
+        let written: Vec<u8> = (0..size).map(|index| index as u8).collect();
+        container
+            .write_sector(0, 0, 1, &written, Some(false))
+            .unwrap();
+        // What a later start of the emulator reads from the saved file.
+        let saved = D88Container::parse(container.bytes().to_vec()).unwrap();
+        for disk in [&container, &saved] {
+            assert_eq!(disk.images().len(), 2);
+            assert_eq!(disk.sector_data(0, 0, 0), Some(&[0x11; 128][..]));
+            assert_eq!(disk.sector_data(0, 0, 1), Some(&written[..]));
+            assert_eq!(disk.sector_data(0, 0, 2), Some(&[0x33; 128][..]));
+            assert_eq!(disk.sector_data(0, 1, 0), Some(&[0x44; 128][..]));
+            assert_eq!(disk.image_bytes(1), Some(&two_sectors(0xb0, false)[..]));
+            let sector = &disk.images()[0].sectors(0).unwrap()[1];
+            assert_eq!((sector.deleted_mark, sector.status), (0, 0));
+            assert_eq!(sector.id, [0, 0, 2, n]);
+            assert_eq!(sector.reserved_bytes, [1, 2, 3, 4, 5]);
+        }
+    }
+}
+
+#[test]
+fn a_data_field_added_without_a_mark_keeps_the_recorded_one() {
+    let mut container = D88Container::parse(missing_data_field(0)).unwrap();
+    container
+        .replace_sector_data(0, 0, 1, &[0x22; 128])
+        .unwrap();
+    let sector = &container.images()[0].sectors(0).unwrap()[1];
+    assert_eq!((sector.deleted_mark, sector.status), (0x10, 0));
+}
+
+#[test]
+fn a_sector_without_data_takes_no_other_size() {
+    let original = missing_data_field(1);
+    let mut container = D88Container::parse(original.clone()).unwrap();
+    assert_eq!(
+        container.write_sector(0, 0, 1, &[0; 128], Some(false)),
+        Err(UpdateError::WrongLength {
+            expected: 0,
+            actual: 128
+        })
+    );
+    assert_eq!(container.bytes(), original);
 }
 
 /// Growing the image must not bring an entry that pointed past its end to life.

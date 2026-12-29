@@ -146,6 +146,7 @@ impl D88Container {
     }
 
     /// Updates exactly one payload while preserving its reserved bytes and neighbors.
+    /// A sector without a payload can get one of the size its N gives.
     ///
     /// # Errors
     ///
@@ -161,13 +162,14 @@ impl D88Container {
     }
 
     /// Replaces a payload and optionally updates its recorded data mark.
+    /// A sector without a payload can get one of the size its N gives.
     ///
     /// # Errors
     ///
     /// Rejects a missing, protected or differently sized sector.
     pub fn write_sector(
         &mut self,
-        image: usize,
+        image_index: usize,
         track: usize,
         sector: usize,
         bytes: &[u8],
@@ -175,7 +177,7 @@ impl D88Container {
     ) -> Result<(), UpdateError> {
         let image = self
             .images
-            .get_mut(image)
+            .get_mut(image_index)
             .ok_or(UpdateError::MissingSector)?;
         if image.write_protected {
             return Err(UpdateError::WriteProtected);
@@ -189,6 +191,18 @@ impl D88Container {
         // in place would change that track too.
         if sector.data.end > image.track_ends[track] {
             return Err(UpdateError::InvalidTrack);
+        }
+        if sector.data.is_empty() && bytes.len() == recorded_size(sector.id[3]) {
+            let header = sector.data.start - SECTOR_HEADER_SIZE..sector.data.start;
+            let mut written = self.source_bytes[header.clone()].to_vec();
+            if let Some(deleted) = deleted {
+                written[7] = if deleted { 0x10 } else { 0 };
+            }
+            // The status recorded why there was nothing to read.
+            written[8] = 0;
+            written[14..16].copy_from_slice(&(bytes.len() as u16).to_le_bytes());
+            written.extend_from_slice(bytes);
+            return self.splice(image_index, header, &written, None);
         }
         if bytes.len() != sector.data.len() {
             return Err(UpdateError::WrongLength {
@@ -210,7 +224,7 @@ impl D88Container {
     ///
     /// # Errors
     ///
-    /// Rejects invalid IDs, sizes, or a protected image.
+    /// Rejects a track without IDs, one outside the image, or a protected image.
     pub fn format_track(
         &mut self,
         image_index: usize,
@@ -227,17 +241,17 @@ impl D88Container {
             return Err(UpdateError::WriteProtected);
         }
         let count = u16::try_from(ids.len()).map_err(|_| UpdateError::InvalidTrack)?;
-        if count == 0 || ids.iter().any(|id| id[3] > 8) {
+        if count == 0 {
             return Err(UpdateError::InvalidTrack);
         }
         let mut formatted = Vec::new();
         for id in ids {
-            let size = 128u16 << id[3];
+            let size = recorded_size(id[3]);
             formatted.extend(id);
             formatted.extend(count.to_le_bytes());
             formatted.extend([0; 8]);
-            formatted.extend(size.to_le_bytes());
-            formatted.resize(formatted.len() + usize::from(size), fill);
+            formatted.extend((size as u16).to_le_bytes());
+            formatted.resize(formatted.len() + size, fill);
         }
         let existing = sectors.first().zip(sectors.last()).map_or(
             image.extent.end..image.extent.end,
@@ -245,21 +259,34 @@ impl D88Container {
                 first.data.start - SECTOR_HEADER_SIZE..last.data.end.min(image.track_ends[track])
             },
         );
-        let new_size = u32::try_from(image.declared_size - existing.len() + formatted.len())
+        self.splice(image_index, existing, &formatted, Some(track))
+    }
+
+    /// Replaces the bytes at `existing` and moves the tracks behind them.
+    /// `moved` is the track that starts there from now on, if that changes.
+    fn splice(
+        &mut self,
+        image_index: usize,
+        existing: Range<usize>,
+        replacement: &[u8],
+        moved: Option<usize>,
+    ) -> Result<(), UpdateError> {
+        let image = &self.images[image_index];
+        let new_size = u32::try_from(image.declared_size - existing.len() + replacement.len())
             .map_err(|_| UpdateError::InvalidTrack)?;
         let start = image.extent.start;
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&self.source_bytes[..existing.start]);
-        bytes.extend_from_slice(&formatted);
+        bytes.extend_from_slice(replacement);
         bytes.extend_from_slice(&self.source_bytes[existing.end..]);
         bytes[start + 0x1c..start + 0x20].copy_from_slice(&new_size.to_le_bytes());
         for (index, &offset) in image.track_offsets[..image.track_count].iter().enumerate() {
             let offset = offset as usize;
             let field = start + 0x20 + index * 4;
-            let new_offset = if index == track {
+            let new_offset = if moved == Some(index) {
                 existing.start - start
             } else if offset != 0 && start + offset >= existing.end {
-                offset - existing.len() + formatted.len()
+                offset - existing.len() + replacement.len()
             } else if offset == 0 && bytes[field..field + 4] != [0; 4] {
                 // Clear an entry ignored at parse time so growth cannot revive it.
                 0
@@ -271,6 +298,11 @@ impl D88Container {
         *self = Self::parse(bytes).map_err(|_| UpdateError::InvalidTrack)?;
         Ok(())
     }
+}
+
+/// The payload bytes N stands for. As in Bubilator88Core, a larger N counts as 7.
+fn recorded_size(n: u8) -> usize {
+    128 << n.min(7)
 }
 
 /// Parses the image at the start of `remaining` and returns its declared size.
