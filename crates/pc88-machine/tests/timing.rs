@@ -692,6 +692,7 @@ fn port_40_loops_see_retrace_and_the_calendar_output_change_on_the_same_read() {
     let program = [
         0x3e, 0x02, 0xd3, 0x10, 0xd3, 0x40, // time set: strobe command 2
         0xaf, 0xd3, 0x40, 0xd3, 0x10, 0x3e, 0x02, 0xd3, 0x40, // strobe command 0
+        0xaf, 0xd3, 0x40, // which runs as the strobe falls
         0x21, 0x00, 0x90, // LD HL,9000h
         0xdb, 0x40, 0xb8, 0x28, 0xfb, // loop: IN A,(40h) / CP B / JR Z,loop
         0x47, 0x77, 0x23, // LD B,A / LD (HL),A / INC HL
@@ -704,7 +705,7 @@ fn port_40_loops_see_retrace_and_the_calendar_output_change_on_the_same_read() {
             let checkpoints = [144_134, half - 1, half + 200_000];
             let machine =
                 assert_matches_single_steps(&program, &[], clock, basic, &[], &checkpoints);
-            let seen: Vec<u8> = (0x9000..0x90ff)
+            let seen: Vec<u8> = (0x9000..machine.main_cpu().registers.hl)
                 .step_by(2)
                 .map(|at| machine.peek_main_memory(at))
                 .collect();
