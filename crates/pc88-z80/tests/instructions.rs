@@ -228,6 +228,28 @@ fn ldir_repeats_at_an_interruptible_boundary_then_finishes() {
 }
 
 #[test]
+fn cpir_and_cpdr_stop_at_a_match_or_when_the_count_ends() {
+    for (opcode, step) in [(0xb1, 1), (0xb9, -1)] {
+        // The second of three bytes matches: Z, and PV for the count left.
+        for (count, matches_at, flags) in [(3, 1, 0x46), (2, 1, 0x42), (2, 9, 0x02)] {
+            let mut board = Board::new(&[0xed, opcode]);
+            board.cpu.registers.af = 0x4200;
+            board.cpu.registers.bc = count;
+            board.cpu.registers.hl = 0x1000;
+            let at = |pass: i16| 0x1000_u16.wrapping_add_signed(step * pass);
+            board.memory[usize::from(at(matches_at))] = 0x42;
+            assert_eq!(board.execute(), 21);
+            assert_eq!(board.cpu.registers.pc, 0);
+            assert_eq!(board.execute(), 16);
+            let registers = board.cpu.registers;
+            assert_eq!(registers.pc, 2);
+            assert_eq!((registers.hl, registers.bc), (at(2), count - 2));
+            assert_eq!(registers.af as u8 & 0xc7, flags, "ED {opcode:02x}");
+        }
+    }
+}
+
+#[test]
 fn index_prefixes_use_the_last_register_and_preserve_hl_for_indexed_loads() {
     let mut board = Board::new(&[0xdd, 0xfd, 0x66, 0xff, 0xfd, 0x74, 1, 0xcb, 0x7c]);
     board.cpu.registers.ix = 0x1001;

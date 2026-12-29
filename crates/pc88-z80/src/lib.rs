@@ -765,9 +765,6 @@ mod tests {
     /// Locks the bus trace and resulting state of every opcode, prefix and
     /// interrupt entry, so a restructured executor can be checked against this
     /// one. Change the expected value only for an intended change in behavior.
-    /// Locks the bus trace and resulting state of every opcode, prefix and
-    /// interrupt entry, so a restructured executor can be checked against this
-    /// one. Change the expected value only for an intended change in behavior.
     #[test]
     fn every_opcode_keeps_its_bus_trace_and_result() {
         assert_eq!(opcode_digest(false), 0x7017_3165_9acb_4924);
