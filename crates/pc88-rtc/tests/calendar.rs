@@ -149,3 +149,181 @@ fn the_next_output_change_is_predicted_to_the_tick() {
         assert_eq!(rtc.ticks_until_data_out_change(), None);
     }
 }
+
+#[test]
+fn a_seed_must_hold_a_date_and_time_that_exist() {
+    let accepts = |time| Rtc::new(time, NonZeroU64::MIN).is_some();
+    let last = Calendar {
+        year: 99,
+        month: 12,
+        day: 31,
+        weekday: 6,
+        hour: 23,
+        minute: 59,
+        second: 59,
+    };
+    let first = Calendar {
+        year: 0,
+        month: 1,
+        day: 1,
+        weekday: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+    for time in [first, last] {
+        assert!(accepts(time), "{time:?}");
+    }
+    // Each one breaks a single field.
+    for time in [
+        Calendar { year: 100, ..last },
+        Calendar { month: 0, ..last },
+        Calendar { month: 13, ..last },
+        Calendar { day: 0, ..last },
+        Calendar { day: 32, ..last },
+        Calendar { weekday: 7, ..last },
+        Calendar { hour: 24, ..last },
+        Calendar { minute: 60, ..last },
+        Calendar { second: 60, ..last },
+    ] {
+        assert!(!accepts(time), "{time:?}");
+    }
+}
+
+#[test]
+fn every_month_ends_on_its_last_day() {
+    for (year, month, last_day) in [
+        (23, 1, 31),
+        (23, 2, 28),
+        (24, 2, 29),
+        // Year 00 is 2000, a leap year.
+        (0, 2, 29),
+        (23, 3, 31),
+        (23, 4, 30),
+        (23, 5, 31),
+        (23, 6, 30),
+        (23, 7, 31),
+        (23, 8, 31),
+        (23, 9, 30),
+        (23, 10, 31),
+        (23, 11, 30),
+    ] {
+        let time = Calendar {
+            year,
+            month,
+            day: last_day,
+            ..fixture()
+        };
+        let beyond = Calendar {
+            day: last_day + 1,
+            ..time
+        };
+        assert!(Rtc::new(beyond, NonZeroU64::MIN).is_none(), "{beyond:?}");
+        let mut rtc = Rtc::new(time, NonZeroU64::MIN).unwrap();
+        rtc.advance_ticks(2);
+        assert_eq!(
+            rtc.calendar(),
+            Calendar {
+                year,
+                month: month + 1,
+                day: 1,
+                weekday: 4,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            }
+        );
+    }
+}
+
+#[test]
+fn seconds_carry_into_the_minutes_and_hours_of_the_same_day() {
+    let start = Calendar {
+        hour: 9,
+        minute: 58,
+        second: 57,
+        ..fixture()
+    };
+    let mut rtc = Rtc::new(start, NonZeroU64::MIN).unwrap();
+    rtc.advance_ticks(4 * 3600 + 5 * 60 + 6);
+    assert_eq!(
+        rtc.calendar(),
+        Calendar {
+            hour: 14,
+            minute: 4,
+            second: 3,
+            ..start
+        }
+    );
+}
+
+/// Sets the time with the parallel commands, which carry no year.
+fn set_parallel(rtc: &mut Rtc, register: u64) {
+    execute(rtc, 1);
+    for index in 0..40 {
+        pulse(rtc, 1, register & (1 << index) != 0);
+    }
+    execute(rtc, 2);
+}
+
+#[test]
+fn parallel_set_writes_five_bytes_and_keeps_the_year() {
+    let mut rtc = Rtc::new(fixture(), NonZeroU64::MIN).unwrap();
+    set_parallel(
+        &mut rtc,
+        u64::from_le_bytes([0x56, 0x34, 0x12, 0x17, 0xb5, 0, 0, 0]),
+    );
+    assert_eq!(
+        rtc.calendar(),
+        Calendar {
+            year: 24,
+            month: 11,
+            day: 17,
+            weekday: 5,
+            hour: 12,
+            minute: 34,
+            second: 56,
+        }
+    );
+}
+
+#[test]
+fn a_set_with_a_digit_above_nine_keeps_the_time() {
+    // Read as tens and units, 0Ah would be a valid ten seconds.
+    for second in [0x0a, 0xa0] {
+        let mut rtc = Rtc::new(fixture(), NonZeroU64::MIN).unwrap();
+        set_parallel(
+            &mut rtc,
+            u64::from_le_bytes([second, 0x34, 0x12, 0x17, 0xb5, 0, 0, 0]),
+        );
+        assert_eq!(rtc.calendar(), fixture(), "{second:02x}");
+    }
+}
+
+#[test]
+fn the_output_is_low_for_the_first_half_of_each_second() {
+    // An odd rate gives the extra tick to the low half.
+    for (ticks_per_second, low, high) in [(10, 5, 5), (5, 3, 2)] {
+        let clock = NonZeroU64::new(ticks_per_second).unwrap();
+        let mut rtc = Rtc::new(fixture(), clock).unwrap();
+        for (level, ticks) in [(false, low), (true, high), (false, low)] {
+            assert_eq!(rtc.data_out(), level);
+            assert_eq!(rtc.ticks_until_data_out_change(), Some(ticks));
+            rtc.advance_ticks(ticks);
+        }
+    }
+}
+
+#[test]
+fn a_reset_clears_the_serial_interface_and_keeps_the_time() {
+    let mut rtc = Rtc::new(fixture(), NonZeroU64::MIN).unwrap();
+    // A latched set command stops the clock; the zeros it takes set no time.
+    execute(&mut rtc, 2);
+    rtc.advance_ticks(1);
+    assert_eq!(rtc.calendar(), fixture());
+
+    rtc.reset_interface();
+    assert_eq!(rtc.calendar(), fixture());
+    rtc.advance_ticks(1);
+    assert_eq!(rtc.calendar().second, 59);
+}
