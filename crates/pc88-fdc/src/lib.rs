@@ -20,6 +20,8 @@ const EXM: u8 = 0x20;
 const BUSY: u8 = 0x10;
 const ABNORMAL: u8 = 0x40;
 const NOT_READY: u8 = 0x08;
+/// ST1: the track has no ID, or the sector no data field; ST2: the latter.
+const MISSING_MARK: u8 = 0x01;
 const NO_DATA: u8 = 0x04;
 const END_OF_CYLINDER: u8 = 0x80;
 const CONTROL_MARK: u8 = 0x40;
@@ -63,6 +65,16 @@ pub struct Sector<'a> {
     pub bytes: &'a [u8],
     pub deleted: bool,
     pub status: u8,
+}
+
+impl Sector<'_> {
+    /// D88 records a sector whose ID has no data field after it with no bytes,
+    /// with this status, or with both.
+    const NO_DATA_FIELD: u8 = 0xf0;
+
+    fn has_data_field(&self) -> bool {
+        !self.bytes.is_empty() && self.status != Self::NO_DATA_FIELD
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -628,14 +640,16 @@ impl Fdc {
         };
         let mut result = DiskResult {
             st0,
-            st1: NO_DATA,
+            st1: MISSING_MARK,
             st2: 0,
-            id: SectorId::default(),
+            id: [track.cylinder, track.head, 1, 1].into(),
         };
         let Some(phase) = self.rotation_phase(track.unit).filter(|_| count != 0) else {
             result.st0 |= ABNORMAL;
             if track.unit >= 2 || !media.ready(track.unit) {
                 result.st0 |= NOT_READY;
+                result.st1 = NO_DATA;
+                result.id = SectorId::default();
             }
             self.disk_result(result, None);
             return;
@@ -649,6 +663,8 @@ impl Fdc {
             result.st1 = 0;
         } else {
             result.st0 |= ABNORMAL;
+            result.st1 = NO_DATA;
+            result.id = SectorId::default();
         }
         self.phase = Phase::DelayedResult {
             at: self.now + u128::from(wait),
@@ -719,13 +735,14 @@ impl Fdc {
             return;
         }
         if matches!(direction, Direction::Format { .. }) {
-            if bytes[3] == 0 || bytes[2] > 7 {
+            if bytes[3] == 0 {
                 self.disk_result(transfer.result(NO_DATA), None);
                 return;
             }
             transfer.bytes.resize(usize::from(bytes[3]) * 4, 0);
         } else {
             let phase = self.spindle_phase();
+            let mut searched = track;
             if matches!(opcode, 6 | 0x0c) {
                 let stepped = self.double_step_track(track);
                 let selection = select_read(media, track, stepped, id, bytes[6], bytes[0], phase);
@@ -733,11 +750,10 @@ impl Fdc {
                 transfer.missing_id = selection.missing_id;
                 transfer.logical = selection.logical.then_some((track.head, id.head));
             } else {
-                let track = if opcode == 2 {
-                    self.track_with_data(media, track)
-                } else {
-                    track
-                };
+                if opcode == 2 {
+                    searched = self.track_with_data(media, track);
+                }
+                let track = searched;
                 (transfer.locations, transfer.missing_id) =
                     select_sectors(media, track, id, bytes[6], bytes[0], phase, false);
                 // A write whose start sector is not on the PCN's track looks
@@ -753,11 +769,37 @@ impl Fdc {
                 }
             }
             if !transfer.load_sector(media) {
-                self.disk_result(transfer.result(NO_DATA), None);
+                // As in Bubilator88Core. F2グランプリSR's protection tells a
+                // read that finds no ID at all from one that finds others.
+                let missing = if !direction.reads() {
+                    NO_DATA | MISSING_MARK
+                } else if media.sector_count(searched) == 0 {
+                    MISSING_MARK
+                } else {
+                    NO_DATA
+                };
+                self.disk_result(transfer.result(missing), None);
                 return;
             }
         }
-        self.arm_transfer(transfer, 0);
+        self.start_sector(transfer);
+    }
+
+    /// Starts the loaded sector. One without a data field has no byte to wait
+    /// for, so the read ends there.
+    fn start_sector(&mut self, transfer: Transfer) {
+        if !transfer.bytes.is_empty() {
+            self.arm_transfer(transfer, 0);
+            return;
+        }
+        let mut result = transfer.result(0);
+        result.st2 |= transfer.st2 & PASSED_OVER;
+        self.phase = Phase::DelayedResult {
+            at: self.now + u128::from(READ_RESULT_GRACE),
+            result,
+            read_tail: true,
+            terminal_id: None,
+        };
     }
 
     fn arm_transfer(&mut self, mut transfer: Transfer, delay: u64) {
@@ -772,7 +814,7 @@ impl Fdc {
         let continues = transfer.diagnostic.is_some() || !read_error(transfer.st1, transfer.st2);
         if continues && transfer.load_sector(media) {
             // The next sector's first byte can raise IRQ before terminal count.
-            self.arm_transfer(transfer, 0);
+            self.start_sector(transfer);
         } else {
             let clean = !read_error(transfer.st1, transfer.st2) && !transfer.size_error;
             let ending = if clean {
@@ -832,11 +874,7 @@ impl Fdc {
                     .map(Into::into)
                     .collect();
                 transfer.id = ids.last().copied().unwrap_or(transfer.id);
-                if ids.iter().any(|id| id.size > 7) {
-                    Err(MediaError::WriteFailed)
-                } else {
-                    media.format_track(track, &ids, fill)
-                }
+                media.format_track(track, &ids, fill)
             }
             Direction::Read => return,
         };
@@ -977,14 +1015,13 @@ impl Transfer {
         sought != reached
     }
 
+    /// Loads the next sector, or returns false if there is none. `bytes` stays
+    /// empty for a read of a sector without a data field.
     fn load_sector(&mut self, media: &impl Media) -> bool {
         let Some(location) = self.locations.front() else {
             return false;
         };
-        let Some(sector) = media
-            .sector(location.track, location.slot)
-            .filter(|sector| !sector.bytes.is_empty())
-        else {
+        let Some(sector) = media.sector(location.track, location.slot) else {
             return false;
         };
         if self.passed_over(Some(location.id)) {
@@ -1002,7 +1039,25 @@ impl Transfer {
             {
                 self.st2 |= CONTROL_MARK;
             }
-            if !matches!(sector.status, 0 | 0x10) {
+            let missing = !sector.has_data_field();
+            // As in Bubilator88Core, a read at another N takes the gap after the
+            // ID for the data unless the image says there is no data mark.
+            if missing
+                && self.diagnostic.is_none()
+                && (location.commanded_size.is_none() || sector.status == Sector::NO_DATA_FIELD)
+            {
+                let (st1, st2) = match sector.status {
+                    0xa0 => (DATA_ERROR, 0),
+                    0xb0 => (DATA_ERROR, DATA_ERROR),
+                    _ => (MISSING_MARK, MISSING_MARK),
+                };
+                self.st1 |= st1;
+                self.st2 |= st2;
+                self.size_error |= location.commanded_size.is_some();
+                return true;
+            }
+            // Read Diagnostic passes over the place of a missing field.
+            if !(missing && self.diagnostic.is_some()) && !matches!(sector.status, 0 | 0x10) {
                 self.st1 |= DATA_ERROR;
                 if sector.status == 0xb0 {
                     self.st2 |= 0x20;
@@ -1025,9 +1080,11 @@ impl Transfer {
                 }
                 diagnostic.expected.record = diagnostic.expected.record.wrapping_add(1);
                 if sector.bytes.len() != diagnostic.length {
-                    // The CRC is checked at the commanded length, so it fails.
-                    self.st1 |= 0x20;
-                    self.st2 |= 0x20;
+                    if !missing {
+                        // The CRC is checked at the commanded length, so it fails.
+                        self.st1 |= 0x20;
+                        self.st2 |= 0x20;
+                    }
                     let location = *location;
                     self.bytes = raw_track::continuation(
                         media,
@@ -1040,7 +1097,12 @@ impl Transfer {
             }
             self.bytes.extend_from_slice(sector.bytes);
         } else {
-            self.bytes.resize(sector.bytes.len(), 0);
+            // The controller writes the data mark itself, so the ID is enough.
+            let size = match sector.bytes.len() {
+                0 => 0x80 << sector.id.size.min(7),
+                recorded => recorded,
+            };
+            self.bytes.resize(size, 0);
         }
         true
     }
