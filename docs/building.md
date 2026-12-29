@@ -201,6 +201,8 @@ scripts/test-mutants.sh dev -j3  # 2番目以降はcargo-mutantsの引数
 
 変更したクレートと、`pc88-machine`、`pc88-app`、`pc88-mcp` のテストを使います。結果は `target/mutants.out/` に残り、見逃しの一覧は `missed.txt` です。終了コードの2は見逃し、3はタイムアウトがあることを示します。見逃しには、壊しても動作が変わらないものも混ざるので、1つずつ確かめてください。
 
+壊したコードがメモリを取り続けることがあるので、1GBを超えたテストのプロセスは止め、見つかった変異として数えます（Linuxではアドレス空間4GB）。テストが起動した別のプロセスには効きません。該当するのは `apps/pc88air` のテストだけです。
+
 設定は `.cargo/mutants.toml` です。クレート全体は `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine` のように直接調べます。差分に `apps/pc88air` の変更があると、並列数（`-j`）の分だけ一時フォルダーでSDLを作り直すので、数分長くかかります。
 
 ## CI
