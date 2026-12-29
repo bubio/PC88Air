@@ -210,7 +210,7 @@ scripts/test-mutants.sh dev -j3  # 2番目以降はcargo-mutantsの引数
 GitHub Actionsで、ローカルと同じスクリプトを実行します。どのジョブも、テスト、ビルド、配布物の順に実行し、ZIPを成果物として保存します。
 
 - `.github/workflows/windows.yml`: Windowsのx64版とx86版を別々に作ります。どちらもx64のランナーでビルドしてテストします。手動実行とリリースのときは、新しいランナーにZIPを展開し、ヘッドレスMCPと、画面付きの起動と終了も確認します。
-- `.github/workflows/macos.yml`: macOSのApple silicon版とIntel版を別々に作ります。Apple silicon版は `macos-26`、Intel版は `macos-26-intel` のランナーで、それぞれネイティブにビルドしてテストします。
+- `.github/workflows/macos.yml`: macOSのApple silicon版とIntel版を別々に作ります。Apple silicon版は `macos-26`、Intel版は `macos-26-intel` のランナーで、それぞれネイティブにビルドしてテストします。Apple silicon版は、`main` へのpushと `main` 向けのpull request、リリース、手動実行のときだけ動き、`dev` などへのpushではIntel版だけが動きます。
 - `.github/workflows/linux.yml`: Linuxのx64版、arm64版、armhf版を別々に作ります（Ubuntu 22.04）。armhf版はarm64のランナーでクロスビルドし、QEMUでテストします。
 
 どのジョブも [Swatinem/rust-cache](https://github.com/Swatinem/rust-cache) で、GitHub Actionsのキャッシュに依存クレートとビルド済みの依存（`sdl3-sys` が作ったSDLを含む）を保存します。キャッシュのキーには `Cargo.lock`、ツールチェーン、`.cargo/config.toml` が入るので、SDLの版やmacOSの最低版を変えると作り直されます。

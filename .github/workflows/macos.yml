@@ -37,15 +37,16 @@ jobs:
   # (both macOS 26 with the same default Xcode) and ships on its own.
   macos:
     name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.arch == 'intel' && 'macos-26-intel' || 'macos-26' }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - arch: apple-silicon
-            runner: macos-26
-          - arch: intel
-            runner: macos-26-intel
+        # Apple silicon runners are scarce and development happens on such a
+        # Mac, so that job only runs for main, releases and manual runs.
+        arch: >-
+          ${{ fromJSON((github.ref == 'refs/heads/main' || github.base_ref == 'main' ||
+          github.event_name == 'release' || github.event_name == 'workflow_dispatch')
+          && '["apple-silicon", "intel"]' || '["intel"]') }}
     defaults:
       run:
         shell: bash
