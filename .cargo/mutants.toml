@@ -1,0 +1,18 @@
+# cargo-mutants settings, used by scripts/test-mutants.sh.
+
+profile = "mutants"
+additional_cargo_args = ["--locked"]
+# Results go to target/mutants.out, which Git ignores.
+output = "target"
+
+# The automatic timeout comes from the mutated crate's own tests, which are
+# much faster than pc88-machine's. A short one reports missed mutants as
+# timeouts.
+minimum_test_timeout = 90
+
+# SDL windows and audio devices need a check by eye and ear.
+exclude_globs = ["crates/pc88-sdl/**"]
+
+# Registers are built from bits that do not overlap, where | and ^ are equal.
+# The | to & mutants remain.
+exclude_re = ['replace \| with \^']

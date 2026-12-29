@@ -188,6 +188,21 @@ scripts/package-linux.sh armhf
 
 ARMv7とNEONを使うので、ARMv6の初代Raspberry PiとZeroでは動きません。
 
+## ミューテーションテスト
+
+[cargo-mutants](https://mutants.rs/)でコードを1か所ずつ壊し、テストが失敗するかを調べます。どのテストも失敗しなければ、その動作は確かめられていない可能性があります。手元で使う補助で、`test-*` とCIには含めません。
+
+```sh
+cargo install cargo-mutants --version 27.1.0 --locked
+scripts/test-mutants.sh          # devから変えた行（未コミットの変更を含む）
+scripts/test-mutants.sh main     # mainから変えた行
+scripts/test-mutants.sh dev -j3  # 2番目以降はcargo-mutantsの引数
+```
+
+変更したクレートと、`pc88-machine`、`pc88-app`、`pc88-mcp` のテストを使います。結果は `target/mutants.out/` に残り、見逃しの一覧は `missed.txt` です。終了コードの2は見逃し、3はタイムアウトがあることを示します。見逃しには、壊しても動作が変わらないものも混ざるので、1つずつ確かめてください。
+
+設定は `.cargo/mutants.toml` です。クレート全体は `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine` のように直接調べます。差分に `apps/pc88air` の変更があると、並列数（`-j`）の分だけ一時フォルダーでSDLを作り直すので、数分長くかかります。
+
 ## CI
 
 GitHub Actionsで、ローカルと同じスクリプトを実行します。どのジョブも、テスト、ビルド、配布物の順に実行し、ZIPを成果物として保存します。
