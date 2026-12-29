@@ -1325,7 +1325,8 @@ fn select_sectors(
             let read = matches!(command & 0x1f, 6 | 0x0c);
             let wrong_mark = read && deleted != (command & 0x1f == 0x0c);
             // Without SK a wrong mark only sets CM, and the read goes on to EOT
-            // as in Bubilator88Core's `resolveReadSequence`.
+            // as in Bubilator88Core's `resolveReadSequence`. With SK the sector is
+            // passed over as on the uPD765; Bubilator88Core still reads it.
             if !wrong_mark || command & 0x20 == 0 {
                 selected.push_back(Location {
                     track: physical,
