@@ -102,6 +102,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_ratio_reports_the_terms_it_was_made_from() {
+        let ratio = ClockRatio::new(7, NonZeroU64::new(11).unwrap());
+        assert_eq!((ratio.numerator(), ratio.denominator().get()), (7, 11));
+    }
+
+    #[test]
     fn split_conversion_matches_one_batch_with_the_same_remainder() {
         for (numerator, denominator) in [(1, 2), (2, 1), (7, 11), (44_100, 3_993_624)] {
             let mut whole = ClockRatio::new(numerator, NonZeroU64::new(denominator).unwrap());

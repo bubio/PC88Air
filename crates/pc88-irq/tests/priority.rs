@@ -63,3 +63,16 @@ fn sound_mask_hides_a_latched_timer_until_unmasked_or_released() {
     irq.clear(Source::SoundTimer);
     assert_eq!(irq.selected(), None);
 }
+
+#[test]
+fn the_sound_mask_starts_set_and_reads_back_whatever_port_e6_enables() {
+    let mut irq = InterruptController::default();
+    assert!(irq.sound_masked());
+    for masked in [false, true, false] {
+        irq.set_sound_masked(masked);
+        for enables in [0, 7] {
+            irq.write_mask(enables);
+            assert_eq!(irq.sound_masked(), masked, "E6={enables}");
+        }
+    }
+}

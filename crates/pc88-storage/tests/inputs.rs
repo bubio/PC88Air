@@ -62,6 +62,35 @@ fn rom_selection_preserves_empty_and_short_reads_and_reports_found_errors() {
     );
 }
 
+#[test]
+fn every_rom_file_reaches_its_own_place() {
+    let fixture = Fixture::new("rom-names");
+    let names = [
+        "N88.ROM",
+        "N80.ROM",
+        "DISK.ROM",
+        "FONT.ROM",
+        "KANJI1.ROM",
+        "KANJI2.ROM",
+        "N88_0.ROM",
+        "N88_1.ROM",
+        "N88_2.ROM",
+        "N88_3.ROM",
+    ];
+    for (value, name) in (1..).zip(names) {
+        fs::write(fixture.0.join(name), [value]).unwrap();
+    }
+    let load = FsStorage
+        .read_roms(std::slice::from_ref(&fixture.0))
+        .unwrap();
+    let roms = load.roms;
+    let [kanji1, kanji2] = roms.kanji;
+    let mut found = vec![roms.n88, roms.n80, roms.disk_rom, roms.font, kanji1, kanji2];
+    found.extend(roms.extensions);
+    assert_eq!(found, (1..=10).map(|value| vec![value]).collect::<Vec<_>>());
+    assert_eq!(load.paths, names.map(|name| fixture.0.join(name)));
+}
+
 fn wav(channels: u16, bits: u16, samples: &[u8]) -> Vec<u8> {
     let rate = 22_050u32;
     let align = channels * bits / 8;
@@ -117,6 +146,50 @@ fn rhythm_prefers_valid_overrides_and_reports_only_invalid_files() {
 }
 
 #[test]
+fn unusable_rhythm_files_are_reported_and_replaced_by_the_bundled_sounds() {
+    let patched = |at: usize, bytes: &[u8]| {
+        let mut file = wav(1, 16, &[1, 0, 2, 0]);
+        file[at..at + bytes.len()].copy_from_slice(bytes);
+        file
+    };
+    let format = wav(1, 16, &[])
+        .windows(4)
+        .position(|bytes| bytes == b"fmt ")
+        .unwrap()
+        + 8;
+    let fixture = Fixture::new("rhythm-errors");
+    let not_wav = "invalid RIFF/WAVE header";
+    let not_pcm = "expected 8-bit or 16-bit mono or stereo PCM";
+    let cases = [
+        ("2608_BD.WAV", patched(0, b"RIFX"), not_wav),
+        ("2608_SD.WAV", patched(8, b"AVI "), not_wav),
+        // Encoding 3 is floating point.
+        ("2608_TOP.WAV", patched(format, &[3]), not_pcm),
+        ("2608_HH.WAV", wav(3, 16, &[0; 6]), not_pcm),
+        ("2608_TOM.WAV", wav(1, 24, &[0; 6]), not_pcm),
+    ];
+    for (name, bytes, _) in &cases {
+        fs::write(fixture.0.join(name), bytes).unwrap();
+    }
+    // A directory exists but cannot be read as a file.
+    let unreadable = fixture.0.join("2608_RIM.WAV");
+    fs::create_dir(&unreadable).unwrap();
+
+    let loaded = FsStorage.read_rhythm(&fixture.0);
+    assert_eq!(loaded.diagnostics.len(), 6);
+    for (diagnostic, (name, _, reason)) in loaded.diagnostics.iter().zip(&cases) {
+        assert_eq!(diagnostic.path, fixture.0.join(name));
+        assert_eq!(diagnostic.reason, *reason, "{name}");
+    }
+    assert_eq!(loaded.diagnostics[5].path, unreadable);
+    let bundled = FsStorage.read_rhythm(&Fixture::new("rhythm-bundled").0);
+    for (sample, bundled) in loaded.samples.iter().zip(&bundled.samples) {
+        assert_eq!(sample.samples, bundled.samples);
+    }
+    assert_eq!(loaded.samples.len(), 6);
+}
+
+#[test]
 fn d88_aliases_have_the_same_identity_and_source_revision() {
     let fixture = Fixture::new("media");
     let first = fixture.0.join("original disk.d88");
@@ -157,6 +230,90 @@ fn d88_image(label: u8) -> Vec<u8> {
     bytes[0] = label;
     bytes[0x1c..0x20].copy_from_slice(&0x2b0_u32.to_le_bytes());
     bytes
+}
+
+#[test]
+fn a_read_only_file_is_a_protected_medium() {
+    let fixture = Fixture::new("read-only");
+    let path = fixture.0.join("disk.d88");
+    fs::write(&path, d88_image(b'A')).unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&path, read_only).unwrap();
+    let media = FsStorage.read_media(&path).unwrap();
+    fs::set_permissions(&path, writable).unwrap();
+    assert!(media.source.host_write_protected);
+    let media = FsStorage.read_media(&path).unwrap();
+    assert!(!media.source.host_write_protected);
+}
+
+/// The write bits alone do not tell: here only the group may write.
+#[cfg(unix)]
+#[test]
+fn a_file_its_owner_cannot_open_for_writing_is_a_protected_medium() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("group-write");
+    let path = fixture.0.join("disk.d88");
+    fs::write(&path, d88_image(b'A')).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o460)).unwrap();
+    // The superuser may write to it all the same.
+    let refused = fs::OpenOptions::new().write(true).open(&path).is_err();
+    let media = FsStorage.read_media(&path).unwrap();
+    assert_eq!(media.source.host_write_protected, refused);
+}
+
+/// Another program can put a different file at the path while a save waits for
+/// the old one, and that file must survive.
+#[cfg(unix)]
+#[test]
+fn a_file_that_appears_at_the_path_during_a_save_is_left_alone() {
+    use std::{thread, time::Duration};
+
+    for saves_changes in [false, true] {
+        let fixture = Fixture::new(&format!("swapped-{saves_changes}"));
+        let path = fixture.0.join("disk.d88");
+        fs::write(&path, d88_image(b'A')).unwrap();
+        let source = FsStorage.read_media(&path).unwrap().source;
+        let newcomer = fixture.0.join("newcomer.d88");
+        fs::write(&newcomer, d88_image(b'X')).unwrap();
+        let image = d88_image(b'B');
+        let change = [ImageWrite {
+            image_index: 0,
+            dirty_generation: 1,
+            bytes: &image,
+        }];
+
+        let held = fs::File::open(&path).unwrap();
+        held.lock().unwrap();
+        let result = thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                FsStorage.write_back(WriteBack {
+                    source: &source,
+                    changes: if saves_changes { &change } else { &[] },
+                    revalidate_file_id: false,
+                })
+            });
+            // The save creates its lock file just before it opens the disk and
+            // waits for `held`. If the swap comes first after all, the save
+            // still has to refuse, only at an earlier check.
+            let is_lock = |entry: std::io::Result<fs::DirEntry>| {
+                let name = entry.unwrap().file_name();
+                name.to_string_lossy().ends_with(".lock")
+            };
+            while !fs::read_dir(&fixture.0).unwrap().any(is_lock) {
+                assert!(!save.is_finished());
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(100));
+            fs::rename(&newcomer, &path).unwrap();
+            held.unlock().unwrap();
+            save.join().unwrap()
+        });
+        assert!(matches!(result, Err(StorageError::Conflict { .. })));
+        assert_eq!(fs::read(&path).unwrap(), d88_image(b'X'));
+    }
 }
 
 #[test]
