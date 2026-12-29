@@ -43,13 +43,6 @@ pub struct Dma {
 }
 
 impl Dma {
-    pub fn reset(&mut self) {
-        *self = Self {
-            sequence: self.sequence,
-            ..Self::default()
-        };
-    }
-
     pub fn write_port(&mut self, port: u8, value: u8) {
         if port == 0x68 {
             self.mode = value;
