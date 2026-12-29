@@ -9,6 +9,9 @@ pub const BYTE_CYCLES: u64 = 128;
 /// T-states per revolution at 300 RPM.
 pub const REVOLUTION_CYCLES: u64 = 800_000;
 const READ_RESULT_GRACE: u64 = 800;
+/// One unit of Specify's step rate time: the data sheet's 1 ms at 8 MHz, which
+/// is 2 ms at the 4 MHz a 2D drive runs the controller at.
+const STEP_UNIT_CYCLES: u64 = 2 * REVOLUTION_CYCLES / 200;
 const CONNECTED_DRIVES: usize = 2;
 
 const RQM: u8 = 0x80;
@@ -245,7 +248,7 @@ impl Default for Fdc {
             now: 0,
             phase: Phase::Idle,
             drives: std::array::from_fn(|_| Drive::default()),
-            step_cycles: 16_000,
+            step_cycles: STEP_UNIT_CYCLES,
             result_irq: false,
             reserved: false,
             double_step: [false; CONNECTED_DRIVES],
@@ -556,7 +559,7 @@ impl Fdc {
         };
         match bytes[0] & 0x1f {
             0x03 => {
-                self.step_cycles = u64::from(16 - (bytes[1] >> 4)) * 16_000;
+                self.step_cycles = u64::from(16 - (bytes[1] >> 4)) * STEP_UNIT_CYCLES;
                 // ND is ignored, as in Bubilator88Core: no DMA serves the
                 // controller, so data bytes always raise IRQ and show EXM.
                 // PC88Behavior's DISK.ROM specifies ND=0 and still expects this.

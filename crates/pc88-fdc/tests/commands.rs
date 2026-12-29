@@ -279,6 +279,26 @@ fn seek_completes_without_bus_traffic_and_sense_omits_the_head_bit() {
     assert_eq!(fdc.status(), 0x80);
 }
 
+/// The data sheet's SRT steps of 1 ms are for an 8 MHz clock. A 2D drive runs
+/// the controller at 4 MHz, which doubles them.
+#[test]
+fn a_step_takes_two_milliseconds_per_srt_unit_and_six_with_the_disk_rom_setting() {
+    const MILLISECOND: u64 = REVOLUTION_CYCLES / 200;
+    let settings = (0..16).map(|srt| (Some(srt << 4 | 0x0a), u64::from(16 - srt) * 2));
+    // DISK.ROM asks for SRT = Dh; the power-on setting is the fastest one.
+    let named = [(Some(0xdf), 6), (None, 2)];
+    for (specify, milliseconds) in settings.chain(named) {
+        let mut fdc = Fdc::default();
+        let mut disk = Disk::default();
+        if let Some(value) = specify {
+            command(&mut fdc, &mut disk, &[0x03, value, 0x03]);
+        }
+        command(&mut fdc, &mut disk, &[0x0f, 0, 3]);
+        let expected = milliseconds * MILLISECOND * 3;
+        assert_eq!(fdc.cycles_until_event(), Some(expected), "{specify:02x?}");
+    }
+}
+
 #[test]
 fn seeking_the_current_cylinder_and_recalibrating_at_zero_complete_immediately() {
     let mut fdc = Fdc::default();
