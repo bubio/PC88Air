@@ -192,6 +192,8 @@ struct Setup {
 /// # Errors
 /// Returns a diagnostic if SDL cannot display the setup window.
 pub fn set_up_rom() -> Result<RomSetup, String> {
+    #[cfg(target_os = "linux")]
+    crate::locale::use_utf8();
     let sdl = sdl3::init().map_err(problem)?;
     let video = sdl.video().map_err(problem)?;
     let words = Text::for_language(preferred_language().as_deref());
