@@ -6,6 +6,8 @@ use pc88_storage::FsStorage;
 use pc88air::cli::{USAGE, parse_desktop};
 
 mod automation;
+#[cfg(windows)]
+mod console;
 mod desktop;
 mod mcp_args;
 #[cfg(windows)]
@@ -13,29 +15,10 @@ mod performance;
 
 fn launch_error(error: impl std::fmt::Display) -> ExitCode {
     eprintln!("PC88Air: {error}");
+    // Without a console or a redirection, only a dialog reaches the user.
     #[cfg(windows)]
-    {
-        use std::io::IsTerminal;
-        use windows_sys::Win32::System::Console::GetConsoleProcessList;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
-        let mut processes = [0u32; 2];
-        // Explorer's temporary console closes immediately on exit. Keep CLI
-        // diagnostics non-interactive when redirected or attached to a shell.
-        // SAFETY: The buffer holds exactly two writable process IDs.
-        if io::stderr().is_terminal()
-            && unsafe { GetConsoleProcessList(processes.as_mut_ptr(), 2) } == 1
-        {
-            let message: Vec<u16> = error.to_string().encode_utf16().chain([0]).collect();
-            // SAFETY: Both strings stay NUL-terminated and live through the call.
-            unsafe {
-                MessageBoxW(
-                    std::ptr::null_mut(),
-                    message.as_ptr(),
-                    windows_sys::w!("PC88Air"),
-                    MB_ICONERROR,
-                );
-            }
-        }
+    if !console::has_stderr() {
+        console::show_error(&error.to_string());
     }
     ExitCode::FAILURE
 }
@@ -63,6 +46,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if !(args.len() == 1 && args[0] == "--sdl-smoke-test") {
+        #[cfg(windows)]
+        console::close_own();
         let options = match parse_desktop(&args) {
             Ok(options) => options,
             Err(error) => return launch_error(error),
