@@ -451,6 +451,7 @@ name = "pc88-sdl"
 version = "1.0.0"
 dependencies = [
  "encoding_rs",
+ "libc",
  "pc88-app",
  "pc88-storage",
  "sdl3",

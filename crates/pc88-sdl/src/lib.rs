@@ -9,6 +9,8 @@ mod controls;
 mod crt;
 mod gamepad;
 mod input;
+#[cfg(target_os = "linux")]
+mod locale;
 mod rom_setup;
 mod status;
 mod window;
