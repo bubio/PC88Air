@@ -98,11 +98,13 @@ fn guest_rom() -> Vec<u8> {
     for (port, value) in [
         (0xff, 0x99),
         (0x5c, 0),
+        // Read the time, then shift it out. Each command runs as STB falls.
         (0x10, 3),
         (0x40, 2),
-        (0x10, 1),
         (0x40, 0),
+        (0x10, 1),
         (0x40, 2),
+        (0x40, 0),
     ] {
         rom.extend([0x3e, value, 0xd3, port]);
     }

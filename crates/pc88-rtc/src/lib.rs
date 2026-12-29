@@ -147,25 +147,12 @@ impl Rtc {
     }
 
     /// Updates C0–C2, DATA IN, CLK and STB at the current guest tick.
+    ///
+    /// The levels are those written to the ports. As in Bubilator88Core, a
+    /// command runs when STB falls, before a clock edge of the same write.
     pub fn set_pins(&mut self, command: u8, data: bool, clock: bool, strobe: bool) {
         let command = command & 7;
-        if clock && !self.clock {
-            if self.mode == 1 {
-                // The width was fixed when the command was strobed; C0-C2 are
-                // free to change while the data is clocked.
-                if self.serial {
-                    // Serial input passes through the four-bit command register.
-                    self.calendar_shift =
-                        (self.calendar_shift >> 1) | (u64::from(self.command_shift & 1) << 47);
-                } else {
-                    let parallel =
-                        ((self.calendar_shift & PARALLEL_MASK) >> 1) | (u64::from(data) << 39);
-                    self.calendar_shift = (self.calendar_shift & !PARALLEL_MASK) | parallel;
-                }
-            }
-            self.command_shift = (self.command_shift >> 1) | (u8::from(data) << 3);
-        }
-        if strobe && !self.strobe {
+        if self.strobe && !strobe {
             self.serial = command == 7;
             self.mode = if self.serial {
                 self.command_shift
@@ -188,6 +175,22 @@ impl Rtc {
                 3 => self.calendar_shift = self.time.encoded(),
                 _ => {}
             }
+        }
+        if clock && !self.clock {
+            if self.mode == 1 {
+                // The width was fixed when the command was strobed; C0-C2 are
+                // free to change while the data is clocked.
+                if self.serial {
+                    // Serial input passes through the four-bit command register.
+                    self.calendar_shift =
+                        (self.calendar_shift >> 1) | (u64::from(self.command_shift & 1) << 47);
+                } else {
+                    let parallel =
+                        ((self.calendar_shift & PARALLEL_MASK) >> 1) | (u64::from(data) << 39);
+                    self.calendar_shift = (self.calendar_shift & !PARALLEL_MASK) | parallel;
+                }
+            }
+            self.command_shift = (self.command_shift >> 1) | (u8::from(data) << 3);
         }
         self.clock = clock;
         self.strobe = strobe;

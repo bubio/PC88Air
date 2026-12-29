@@ -327,3 +327,36 @@ fn a_reset_clears_the_serial_interface_and_keeps_the_time() {
     rtc.advance_ticks(1);
     assert_eq!(rtc.calendar().second, 59);
 }
+
+#[test]
+fn a_command_runs_when_its_strobe_falls() {
+    let mut rtc = Rtc::new(fixture(), NonZeroU64::MIN).unwrap();
+    // The output leaves its 1 Hz signal once command 1 has run.
+    let shifting = |rtc: &Rtc| rtc.ticks_until_data_out_change().is_none();
+    rtc.set_pins(1, false, false, true);
+    assert!(!shifting(&rtc));
+    // C0-C2 count as they are at the falling edge.
+    rtc.set_pins(0, false, false, true);
+    rtc.set_pins(0, false, false, false);
+    assert!(!shifting(&rtc));
+
+    rtc.set_pins(0, false, false, true);
+    rtc.set_pins(1, false, false, true);
+    assert!(!shifting(&rtc));
+    rtc.set_pins(1, false, false, false);
+    assert!(shifting(&rtc));
+}
+
+#[test]
+fn a_strobe_that_falls_as_the_clock_rises_runs_first() {
+    let time = Calendar {
+        second: 59,
+        ..fixture()
+    };
+    let mut rtc = Rtc::new(time, NonZeroU64::MIN).unwrap();
+    execute(&mut rtc, 3);
+    rtc.set_pins(1, false, false, true);
+    rtc.set_pins(1, false, true, false);
+    // The clock already shifts: bit 1 of 59h is out, not bit 0.
+    assert!(!rtc.data_out());
+}
