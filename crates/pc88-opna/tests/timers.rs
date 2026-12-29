@@ -147,3 +147,63 @@ fn flag_deadline_is_the_first_tick_that_sets_a_timer_flag() {
         }
     }
 }
+
+#[test]
+fn a_prescaler_change_scales_the_rest_of_a_running_timer() {
+    // Timer A counts 4 x 72 cycles. Halfway, 2EH halves and 2FH thirds them.
+    for (select, rest) in [(0x2d, 144), (0x2e, 72), (0x2f, 48)] {
+        let mut opna = Opna::new(ClockRatio::new(1, NonZeroU64::MIN));
+        write(&mut opna, Bank::Main, 0x24, 0xff);
+        write(&mut opna, Bank::Main, 0x25, 0);
+        write(&mut opna, Bank::Main, 0x27, 5);
+        assert_eq!(opna.advance_ticks(144), Ok(None));
+        opna.select_address(Bank::Main, select);
+        assert_eq!(opna.advance_ticks(rest - 1), Ok(None), "{select:02x}");
+        assert_eq!(opna.advance_ticks(1), Ok(Some(IrqEdge::Asserted)));
+    }
+}
+
+#[test]
+fn the_flag_control_masks_only_the_named_timer() {
+    let mut opna = Opna::new(ClockRatio::new(1, NonZeroU64::MIN));
+    write(&mut opna, Bank::Main, 0x24, 0xff);
+    write(&mut opna, Bank::Main, 0x25, 3);
+    write(&mut opna, Bank::Main, 0x27, 5);
+    assert_eq!(opna.advance_ticks(72), Ok(Some(IrqEdge::Asserted)));
+    assert!(opna.irq());
+    // Mask timer B.
+    assert_eq!(write(&mut opna, Bank::Extended, 0x10, 2), None);
+    assert_eq!(opna.read_status(Bank::Main) & 3, 1);
+    assert!(opna.irq());
+    assert_eq!(
+        write(&mut opna, Bank::Extended, 0x10, 1),
+        Some(IrqEdge::Cleared)
+    );
+    assert!(!opna.irq());
+}
+
+#[test]
+fn the_status_is_stable_once_busy_ends() {
+    let mut opna = Opna::new(ClockRatio::new(1, NonZeroU64::MIN));
+    assert!(opna.status_is_stable());
+    write(&mut opna, Bank::Main, 0x30, 0);
+    // 83 clocks at 8 MHz.
+    opna.advance_ticks(41).unwrap();
+    assert!(!opna.status_is_stable());
+    opna.advance_ticks(1).unwrap();
+    assert!(opna.status_is_stable());
+}
+
+#[test]
+fn reads_return_ssg_registers_idle_ports_and_the_device_id() {
+    for (chip, id) in [(SoundChip::Ym2203, 0xff), (SoundChip::Ym2608, 1)] {
+        let mut opna = Opna::with_chip(ClockRatio::new(1, NonZeroU64::MIN), chip);
+        for (address, expected) in [(0x0d, 0x5a), (0x0e, 0xff), (0x0f, 0xff), (0xff, id)] {
+            write(&mut opna, Bank::Main, address, 0x5a);
+            assert_eq!(opna.read_data(Bank::Main), expected, "{chip:?} {address:x}");
+        }
+    }
+    let mut opn = Opna::with_chip(ClockRatio::new(1, NonZeroU64::MIN), SoundChip::Ym2203);
+    write(&mut opn, Bank::Main, 0x10, 0x5a);
+    assert_eq!(opn.read_data(Bank::Main), 0xff);
+}

@@ -760,3 +760,117 @@ fn ym2608_lfo_matches_reference_after_disable_and_rate_change() {
         assert_eq!(actual, expected, "sensitivity {sensitivity:#04x}");
     }
 }
+
+#[test]
+fn adpcm_registers_do_not_restart_the_ssg_envelope() {
+    let run = |address| {
+        let mut opna = chip(1);
+        for (register, value) in [(7, 0x3f), (8, 0x10), (11, 100), (13, 0)] {
+            write(&mut opna, Bank::Main, register, value);
+        }
+        opna.advance_ticks(20_000).unwrap();
+        write(&mut opna, Bank::Extended, address, 0);
+        render(&mut opna, 20_000)
+    };
+    assert!(run(0x0b)[0].left > 0);
+    assert_eq!(run(0x0d), run(0x0b));
+}
+
+#[test]
+fn discarding_hours_of_ssg_at_once_matches_shorter_advances() {
+    // The tone, noise and envelope pass 2^32 steps, the most 32 bits hold.
+    const CHUNK: u64 = 1_000_000_007;
+    // Both parities of the half periods that a repeating envelope skips.
+    for (shape, chunks) in (0..16).flat_map(|shape| [(shape, 79), (shape, 80)]) {
+        let make = || {
+            let mut opna = chip(1);
+            for (register, value) in [
+                (0, 3),
+                (2, 7),
+                (6, 1),
+                (7, 0x1c),
+                (8, 15),
+                (9, 15),
+                (10, 0x10),
+                (11, 1),
+                (13, shape),
+            ] {
+                write(&mut opna, Bank::Main, register, value);
+            }
+            opna
+        };
+        let mut whole = make();
+        whole.advance_ticks(CHUNK * chunks).unwrap();
+        let mut split = make();
+        for _ in 0..chunks {
+            split.advance_ticks(CHUNK).unwrap();
+        }
+        assert!(
+            render(&mut whole, 40_000) == render(&mut split, 40_000),
+            "shape {shape:x}, {chunks} chunks"
+        );
+    }
+}
+
+#[test]
+fn leaving_csm_within_a_pulse_releases_before_the_next_key() {
+    // X88000M's PCM: the release turns the inverted SSG-type envelope over, so
+    // the key that follows starts its attack from the quiet end.
+    let mut opna = chip(1);
+    for slot in 0..4 {
+        for (register, value) in [
+            (0x32, 1),
+            (0x42, 0),
+            (0x52, 20),
+            (0x62, 0),
+            (0x72, 0),
+            (0x82, 15),
+            (0x92, 0x0c),
+        ] {
+            write(&mut opna, Bank::Main, register + slot * 4, value);
+        }
+    }
+    for (register, value) in [
+        (0xa6, 0x32),
+        (0xa2, 0),
+        (0xb2, 7),
+        (0xb6, 0xc0),
+        (0x24, 0xfd),
+        (0x25, 2),
+        (0x27, 0x81),
+    ] {
+        write(&mut opna, Bank::Main, register, value);
+    }
+    // The pulse starts at 720 and would last 72 cycles.
+    let mut samples = render(&mut opna, 730);
+    write(&mut opna, Bank::Main, 0x27, 0);
+    write(&mut opna, Bank::Main, 0x28, 0xf2);
+    samples.extend(render(&mut opna, 3_000));
+    let heard: Vec<_> = samples.iter().map(|s| s.left).collect();
+    assert_eq!(heard[7..11], [0, 231, 700, 0]);
+    assert!(heard[10..].iter().all(|&left| left == 0));
+}
+
+#[test]
+fn skipping_envelope_cycles_keeps_the_direction_of_a_triangle() {
+    // Pieces of 100 cycles are too short to skip a cycle of the envelope.
+    for (shape, pieces) in (8..16).flat_map(|shape| (1..40).map(move |pieces| (shape, pieces))) {
+        let make = || {
+            let mut opna = chip(1);
+            for (register, value) in [(7, 0x3f), (8, 0x10), (11, 1), (13, shape)] {
+                write(&mut opna, Bank::Main, register, value);
+            }
+            opna
+        };
+        let mut whole = make();
+        whole.advance_ticks(100 * pieces).unwrap();
+        let mut split = make();
+        for _ in 0..pieces {
+            split.advance_ticks(100).unwrap();
+        }
+        assert!(
+            render(&mut whole, 2_000) == render(&mut split, 2_000),
+            "shape {shape:x}, {pieces} pieces"
+        );
+    }
+}

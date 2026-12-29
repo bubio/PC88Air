@@ -532,3 +532,58 @@ fn adpcm_and_rhythm_advanced_by_flag_deadlines_match_single_ticks() {
         assert!(audio[0] == audio[1], "audio, seed {seed}");
     }
 }
+
+#[test]
+fn unmasking_brdy_raises_it_while_a_byte_can_be_transferred() {
+    // Reads and writes of the RAM, and playback that waits for its first byte.
+    for control in [0x20, 0x60, 0x80] {
+        let mut opna = chip(1);
+        // BRDY starts masked, and EOS stays enabled.
+        ext(&mut opna, 0x10, 0x0b);
+        ext(&mut opna, 0, control);
+        assert_eq!(opna.read_status(Bank::Extended) & 0x0c, 0);
+        assert_eq!(ext(&mut opna, 0x10, 0x03), Some(IrqEdge::Asserted));
+        assert_eq!(opna.read_status(Bank::Extended) & 0x0c, 0x08);
+    }
+}
+
+#[test]
+fn a_start_with_the_reset_bit_does_not_play() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa1);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x20, 0);
+    assert!(render(&mut opna, 2_000).iter().all(|s| s.left == 0));
+}
+
+#[test]
+fn a_repeating_playback_has_no_flag_deadline() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xb0);
+    assert_eq!(opna.ticks_until_flag_change(), None);
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa0);
+    assert!(opna.ticks_until_flag_change().is_some());
+}
+
+#[test]
+fn the_ram_moves_to_a_new_chip() {
+    let mut previous = chip(1);
+    ram_write(&mut previous, 0, 2, &[0x12, 0x34]);
+    let mut opna = chip(1);
+    opna.preserve_adpcm_ram_from(&mut previous);
+    ext(&mut opna, 4, 1);
+    ext(&mut opna, 0, 0x20);
+    opna.select_address(Bank::Extended, 8);
+    let bytes = [(); 4].map(|()| opna.read_data(Bank::Extended));
+    assert_eq!(bytes, [0, 0, 0x12, 0x34]);
+}
+
+#[test]
+fn an_empty_advance_keeps_the_sample_captured_before_a_volume_write() {
+    let mut opna = chip(2);
+    playback(&mut opna, 0xa0);
+    assert_eq!(render(&mut opna, 667).len(), 3);
+    opna.advance_ticks(0).unwrap();
+    ext(&mut opna, 11, 0);
+    assert_eq!(stereo(&render(&mut opna, 1)), [[161, 0]]);
+}
