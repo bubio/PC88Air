@@ -20,6 +20,10 @@ const NOT_READY: u8 = 0x08;
 const NO_DATA: u8 = 0x04;
 const END_OF_CYLINDER: u8 = 0x80;
 const CONTROL_MARK: u8 = 0x40;
+/// Held in ST2's unused bit 7 after SK passed over a sector, until the read goes
+/// on past it: the next byte or the end of the read turns it into CM, and an
+/// earlier terminal count drops it. Never visible to the guest.
+const PASSED_OVER: u8 = 0x80;
 const DATA_ERROR: u8 = 0x20;
 
 /// A physical track selection, independent of a sector's recorded ID.
@@ -159,6 +163,14 @@ struct DiskResult {
 }
 
 impl DiskResult {
+    /// The result once the controller has gone on past any skipped sector.
+    fn settled(self) -> Self {
+        Self {
+            st2: settle_passed_over(self.st2),
+            ..self
+        }
+    }
+
     fn bytes(self) -> [u8; 7] {
         [
             self.st0,
@@ -390,7 +402,7 @@ impl Fdc {
                 ..
             } if self.now >= *at => {
                 self.disk_result(
-                    *result,
+                    result.settled(),
                     terminal_id.filter(|_| result.st1 == END_OF_CYLINDER),
                 );
             }
@@ -425,6 +437,7 @@ impl Fdc {
         self.hold_seek_irqs();
         let byte = transfer.bytes[transfer.cursor];
         transfer.cursor += 1;
+        transfer.st2 = settle_passed_over(transfer.st2);
         if transfer.cursor == transfer.bytes.len() {
             self.finish_read_sector(transfer, media);
         } else {
@@ -497,6 +510,7 @@ impl Fdc {
                 ..
             } if *read_tail || terminal_id.is_some() => {
                 let mut result = *result;
+                result.st2 &= !PASSED_OVER;
                 if let Some(id) = terminal_id {
                     result.st1 = 0;
                     result.st0 &= !ABNORMAL;
@@ -768,9 +782,16 @@ impl Fdc {
             } else {
                 0
             };
+            let passed_over = continues
+                && transfer.locations.is_empty()
+                && transfer.passed_over(transfer.missing_id);
+            let mut result = transfer.result(ending);
+            if passed_over {
+                result.st2 |= PASSED_OVER;
+            }
             self.phase = Phase::DelayedResult {
                 at: self.now + u128::from(READ_RESULT_GRACE),
-                result: transfer.result(ending),
+                result,
                 read_tail: true,
                 terminal_id: clean.then_some(next),
             };
@@ -915,17 +936,42 @@ impl Transfer {
 
     fn result(&self, st1: u8) -> DiskResult {
         let st1 = st1 | self.st1 | if self.size_error { DATA_ERROR } else { 0 };
-        let abnormal = read_error(st1, self.st2);
+        let st2 = self.st2 & !PASSED_OVER;
+        let abnormal = read_error(st1, st2);
         DiskResult {
             st0: self.st0 | if abnormal { ABNORMAL } else { 0 },
             st1,
-            st2: self.st2,
+            st2,
             id: if self.size_error {
                 self.command_id
             } else {
                 self.id
             },
         }
+    }
+
+    /// Whether SK passed over sectors since the last one read, when the read
+    /// went on to `reached`, or to EOT if that is `None`. `select_sectors`
+    /// takes consecutive records, so a gap can only be a skipped sector.
+    fn passed_over(&self, reached: Option<SectorId>) -> bool {
+        if self.expected_deleted.is_none() || self.logical.is_some() {
+            return false;
+        }
+        let sought = match self.previous {
+            None => Some(self.command_id),
+            Some(Location { id, .. }) if id.record < self.end_record => Some(SectorId {
+                record: id.record + 1,
+                ..id
+            }),
+            Some(Location { track, id, .. }) => {
+                (self.multi_track && track.head == 0).then_some(SectorId {
+                    head: 1,
+                    record: 1,
+                    ..id
+                })
+            }
+        };
+        sought != reached
     }
 
     fn load_sector(&mut self, media: &impl Media) -> bool {
@@ -938,6 +984,9 @@ impl Transfer {
         else {
             return false;
         };
+        if self.passed_over(Some(location.id)) {
+            self.st2 |= PASSED_OVER;
+        }
         self.id = location.id;
         self.st0 = (self.st0 & !4) | (location.track.head << 2);
         self.bytes.clear();
@@ -998,6 +1047,14 @@ impl Transfer {
 /// the read goes on past the deleted sector and keeps CM in ST2.
 fn read_error(st1: u8, st2: u8) -> bool {
     st1 != 0 || st2 & !CONTROL_MARK != 0
+}
+
+fn settle_passed_over(st2: u8) -> u8 {
+    if st2 & PASSED_OVER == 0 {
+        st2
+    } else {
+        st2 & !PASSED_OVER | CONTROL_MARK
+    }
 }
 
 fn command_len(command: u8) -> usize {
@@ -1327,6 +1384,7 @@ fn select_sectors(
             // Without SK a wrong mark only sets CM, and the read goes on to EOT
             // as in Bubilator88Core's `resolveReadSequence`. With SK the sector is
             // passed over as on the uPD765; Bubilator88Core still reads it.
+            // Both set CM: `Transfer::passed_over` finds the gap this leaves.
             if !wrong_mark || command & 0x20 == 0 {
                 selected.push_back(Location {
                     track: physical,
