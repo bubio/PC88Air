@@ -58,7 +58,7 @@ The one battery we can't include is the PC-8801 BIOS ROM. PC88Air has a small bo
 ## Why PC88Air
 
 - **Written in Rust.** The CPUs, video, sound and disk drives are all Rust. SDL3 only connects them to your screen, speakers and keyboard.
-- **Light on the CPU.** It runs even on a laptop from about 20 years ago (a 2007 MacBook Pro with a Core 2 Duo), and on a Raspberry Pi Zero 2 W.
+- **Light on the CPU.** It runs even on a laptop from about 20 years ago and on a Raspberry Pi Zero 2 W.
 - **Small footprint.** The download is under 5 MB, games included. The emulator is a single executable, and it runs in less than 50 MB of memory.
 
 ## Quick Start
