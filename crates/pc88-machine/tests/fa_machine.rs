@@ -662,3 +662,43 @@ fn port_f4_makes_a_drive_step_twice_per_cylinder() {
         assert_eq!(machine.read_sub_port(0xfb) == 0x99, found, "{control:02X?}");
     }
 }
+
+#[test]
+fn legacy_access_lamps_light_without_a_disk_but_not_for_the_boot_sector() {
+    let mut empty = machine(vec![], false, MachineProfile::default());
+    for drive in 1..=2 {
+        empty.media_mut().set_mount(drive, None);
+    }
+    command(&mut empty, 2, &[1, 1, 0, 1]);
+    assert_eq!(status(&mut empty), 0x81);
+    assert!(empty.drive_activity(1) && !empty.drive_activity(0));
+    command(&mut empty, 1, &[1, 0, 0, 1]);
+    for _ in 0..256 {
+        put(&mut empty, 0);
+    }
+    assert_eq!(status(&mut empty), 0x81);
+    assert!(empty.drive_activity(0));
+
+    // Drive 3 does not exist.
+    command(&mut empty, 2, &[1, 2, 0, 1]);
+    assert_eq!(status(&mut empty), 0x81);
+
+    let mut booted = two_sided_machine();
+    command(&mut booted, 0x10, &[]);
+    assert_eq!(status(&mut booted), 0xc0);
+    assert!(!booted.drive_activity(0) && !booted.drive_activity(1));
+}
+
+#[test]
+fn a_refused_legacy_write_still_moves_the_head() {
+    let mut machine = machine(vec![], false, MachineProfile::default());
+    let disk = add_disk(machine.media_mut(), 0x11, true);
+    assert!(machine.media_mut().set_mount(1, Some(disk)));
+    assert_eq!(response(&mut machine, 0x14, &[0]), [0x78]);
+    command(&mut machine, 1, &[1, 0, 2, 1]);
+    for _ in 0..256 {
+        put(&mut machine, 0);
+    }
+    assert_eq!(status(&mut machine), 0x81);
+    assert_eq!(response(&mut machine, 0x14, &[0]), [0x68]);
+}

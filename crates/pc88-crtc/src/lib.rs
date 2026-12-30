@@ -49,6 +49,11 @@ impl Geometry {
         if self.skip_line { 2 } else { 1 }
     }
 
+    /// Bytes the DMA fetches for one text row: characters, then attributes.
+    pub fn bytes_per_row(self) -> usize {
+        usize::from(self.columns) + 2 * usize::from(self.attributes_per_row)
+    }
+
     /// Text rows the DMA fetches for one frame.
     pub const fn fetched_rows(self) -> u16 {
         (self.rows as u16).div_ceil(self.rows_per_fetch())

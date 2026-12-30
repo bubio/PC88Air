@@ -574,3 +574,35 @@ fn port_32_deselects_a_graphics_plane_only_for_the_extended_mode() {
         assert_eq!(machine.read_main_memory(0xc000), 0x34, "{value:02X}");
     }
 }
+
+#[test]
+fn ports_11_to_1f_and_22_to_2f_repeat_those_before_them() {
+    // What the calendar sends back after its bits were shifted in.
+    let shifted = |port| {
+        let mut machine = machine();
+        machine.write_main_port(port, 1);
+        for strobe in [2, 0] {
+            machine.write_main_port(0x40, strobe);
+        }
+        let mut output = [false; 96];
+        for (clock, bit) in output.iter_mut().enumerate() {
+            *bit = machine.read_main_port(0x40) & 0x10 != 0;
+            machine.write_main_port(port, u8::from(clock % 3 == 0) << 3 | 1);
+            for level in [4, 0] {
+                machine.write_main_port(0x40, level);
+            }
+        }
+        output
+    };
+    let expected = shifted(0x10);
+    assert!(expected[60..].windows(3).all(|bits| bits.contains(&true)));
+    for alias in 0x11..=0x1f {
+        assert_eq!(shifted(alias), expected, "{alias:02x}");
+        assert_eq!(machine().read_main_port(alias), 0xff);
+    }
+    // The serial port's data, then its status.
+    for alias in 0x22..=0x2f {
+        let expected = [0, 0x05][usize::from(alias & 1)];
+        assert_eq!(machine().read_main_port(alias), expected, "{alias:02x}");
+    }
+}

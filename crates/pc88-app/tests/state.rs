@@ -57,10 +57,10 @@ fn rejects_stale_or_damaged_states_without_changing_the_session_or_disk() {
         ));
     }
     let mut bad = state.clone();
-    bad[4] = 2;
+    bad[4] = 3;
     assert!(matches!(
         live.load_state(&bad, &FsStorage),
-        Err(StateError::Version(2))
+        Err(StateError::Version(3))
     ));
     bad = state.clone();
     bad[41] ^= 1;

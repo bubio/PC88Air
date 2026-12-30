@@ -5,7 +5,7 @@ use std::sync::Arc;
 use pc88_fdc::Media;
 use pc88_video::{RasterMode, WIDTH};
 
-use crate::bus::Bus;
+use crate::bus::{Bus, SPECIAL_CONTROL};
 use crate::{GuestTick, Machine, Monitor, RunError};
 
 const HEIGHT: usize = 400;
@@ -309,12 +309,12 @@ impl VideoOutput {
             usize::MAX
         };
         if self.attribute_row != Some(row) {
-            self.load_attributes(bus, &bus.text, row);
+            self.load_attributes(bus, bus.shown_text(), row);
         }
         let mode = bus.raster_mode();
-        let (palette, background) = bus.video.colors();
+        let (palette, _) = bus.video.colors();
         let mut palette = palette.map(|color| xrgb(color.channels()));
-        let mut background = xrgb(background.channels());
+        let mut background = xrgb(bus.background().channels());
         let text_visible = bus.text_visible();
         let mono_graphics = bus.port31 & 0x10 == 0;
         if mono_graphics {
@@ -335,14 +335,14 @@ impl VideoOutput {
         let columns = usize::from(geometry.columns);
         let wide = bus.port30 & 1 == 0;
         let color_text = bus.port30 & 2 == 0;
-        let draws_text = text_visible && geometry.display_mode & 7 != 3;
         let stride = columns + usize::from(geometry.attributes_per_row) * 2;
         let cursor = bus.crtc.cursor().filter(|_| !bus.crtc.cursor_blink_off());
         let mut reverse_display = bus.crtc.reverse_display();
         let block_cursor_mode = bus.crtc.cursor_mode() & 2 != 0;
-        let text_row = bus.text.get(row * stride..).unwrap_or_default();
-        let text_len = if draws_text {
-            columns.min(text_row.len()).min(80)
+        // Rows without data hold characters 0, which the reversal still fills.
+        let text_row = bus.shown_text().get(row * stride..).unwrap_or_default();
+        let text_len = if text_visible && !bus.text.is_empty() {
+            columns.min(80)
         } else {
             0
         };
@@ -372,7 +372,8 @@ impl VideoOutput {
             text: [0; 80],
             attributes,
         };
-        cells.text[..text_len].copy_from_slice(&text_row[..text_len]);
+        let fetched = text_len.min(text_row.len());
+        cells.text[..fetched].copy_from_slice(&text_row[..fetched]);
         if self.lines.is_empty() {
             self.lines.resize_with(HEIGHT, || None);
             self.pending.resize(HEIGHT, None);
@@ -414,10 +415,16 @@ impl VideoOutput {
         };
         for y in (0..self.pending.len()).step_by(scale) {
             if let Some(input) = self.pending[y].take() {
-                self.render_line(bus, y, scale, input, &mut pairs);
+                if scale == 2 && input.mode == Some(RasterMode::Mono400) {
+                    // The graphics have twice the lines of the monitor's text.
+                    self.render_line(bus, y, 1, input.clone(), &mut pairs);
+                    self.render_line(bus, y + 1, 1, input, &mut pairs);
+                } else {
+                    self.render_line(bus, y, scale, input, &mut pairs);
+                }
             } else {
                 self.drawing[y * WIDTH..(y + scale) * WIDTH].fill(0);
-                self.lines[y] = None;
+                self.lines[y..y + scale].fill_with(|| None);
             }
         }
     }
@@ -557,6 +564,7 @@ impl VideoOutput {
             }
         }
         for destination in y + 1..y + scale {
+            self.lines[destination] = None;
             self.drawing
                 .copy_within(y * WIDTH..(y + 1) * WIDTH, destination * WIDTH);
         }
@@ -568,13 +576,14 @@ impl VideoOutput {
         let columns = usize::from(geometry.columns);
         let bytes = 2 * usize::from(geometry.attributes_per_row);
         let start = row * (columns + bytes) + columns;
-        let pairs = text
-            .get(start..start + bytes)
-            .unwrap_or_default()
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .filter(|pair| bus.port30 & 1 != 0 || pair[0] & 1 == 0);
+        // What was not fetched reads as 0.
+        let mut fetched = [0; 40];
+        let source = text.get(start..).unwrap_or_default();
+        let available = source.len().min(bytes);
+        fetched[..available].copy_from_slice(&source[..available]);
+        let pairs = fetched[..bytes].as_chunks::<2>().0.iter().filter(|pair| {
+            (bus.port30 & 1 != 0 || pair[0] & 1 == 0) && pair[0] & 0x7f != SPECIAL_CONTROL
+        });
         let mut positions = [false; 128];
         for pair in pairs.clone() {
             positions[usize::from(pair[0] & 0x7f)] = true;

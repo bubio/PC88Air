@@ -13,8 +13,9 @@ use pc88_pio::{Pio, Port, Side};
 use pc88_rtc::{Calendar, Rtc};
 use pc88_time::{ClockRatio, GuestTick};
 use pc88_usart::{EventKind, Usart};
-use pc88_video::{Plane, RasterMode, Video};
+use pc88_video::{Plane, RasterMode, Rgb, Video};
 
+use crate::additions::Apart;
 use crate::output::VideoOutput;
 use crate::watch::{ArmedWatches, MemoryLocation, MemoryRegion, Write};
 use pc88_z80::bus::BusCycle;
@@ -130,6 +131,7 @@ pub(crate) struct Bus<M> {
     motors: u8,
     drive_select: u8,
     pub(crate) watches: ArmedWatches,
+    pub(crate) additions: Apart,
 }
 
 impl<M: Media> Bus<M> {
@@ -222,6 +224,7 @@ impl<M: Media> Bus<M> {
             motors: 0,
             drive_select: 0,
             watches: ArmedWatches::default(),
+            additions: Apart::default(),
         }
     }
 
@@ -556,7 +559,7 @@ impl<M: Media> Bus<M> {
         }
         let mask = !(self.layers >> 1) & 7;
         Some(match self.port31 & 0x11 {
-            0 if self.profile.monitor == Monitor::Khz24 => RasterMode::Mono400,
+            0 => RasterMode::Mono400,
             // Per-plane suppression through port 53 only applies to mono graphics.
             0x10 | 0x11 => RasterMode::Color200 { plane_mask: 7 },
             _ => RasterMode::Mono200 { plane_mask: mask },
@@ -588,7 +591,7 @@ impl<M: Media> Bus<M> {
         } else {
             column & !1
         };
-        let code = *self.text.get(line / span * stride + column)?;
+        let code = *self.shown_text().get(line / span * stride + column)?;
         let cell_line = line % span;
         let font_row = if cell_line < pitch {
             self.font_row(cell_line)
@@ -619,8 +622,28 @@ impl<M: Media> Bus<M> {
         self.kanji_address[level] = u16::from_le_bytes(bytes);
     }
 
+    /// The fetched text up to where a special control character ended it.
+    pub(crate) fn shown_text(&self) -> &[u8] {
+        let end = self
+            .additions
+            .0
+            .text_end
+            .map_or(usize::MAX, |end| end as usize);
+        &self.text[..self.text.len().min(end)]
+    }
+
+    /// The background of monochrome screens, which each palette mode keeps for
+    /// itself.
+    pub(crate) fn background(&self) -> Rgb {
+        if self.port32 & 0x20 == 0 {
+            self.additions.0.digital_background
+        } else {
+            self.video.colors().1
+        }
+    }
+
     pub(crate) fn read_main_port(&mut self, port: u16) -> u8 {
-        match port as u8 {
+        match decoded_main_port(port) {
             port @ (0..=0x0e) => self.keyboard.read(port),
             0x20 => {
                 let (value, event) = self.usart.read_data(self.tick);
@@ -680,7 +703,7 @@ impl<M: Media> Bus<M> {
     }
 
     pub(crate) fn write_main_port(&mut self, port: u16, value: u8) {
-        match port as u8 {
+        match decoded_main_port(port) {
             0x10 => {
                 self.port10 = value;
                 self.calendar_pins();
@@ -726,7 +749,7 @@ impl<M: Media> Bus<M> {
             0x47 => self.write_opna(Bank::Extended, value),
             0x50 => self.crtc.write_parameter(value),
             0x51 => self.crtc.write_command(value),
-            0x52 => self.video.write_background(value, self.port32 & 0x20 != 0),
+            0x52 => self.additions.0.digital_background = Rgb::digital(value >> 4),
             0x53 => self.layers = value,
             p @ 0x54..=0x5b => {
                 self.video
@@ -1092,6 +1115,7 @@ impl<M: Media> Bus<M> {
             self.irq.request(Source::VerticalRetrace);
             self.dma.begin_vertical_retrace();
             self.text.clear();
+            self.additions.0.text_end = None;
             self.dma_next = Some(self.tick);
         }
         self.flush_text_dma(self.tick);
@@ -1166,7 +1190,7 @@ impl<M: Media> Bus<M> {
     /// bytes it has not fetched yet are read as the RAM holds them now.
     pub(crate) fn whole_text(&self) -> Cow<'_, [u8]> {
         if self.dma_next.is_none() {
-            return Cow::Borrowed(&self.text);
+            return Cow::Borrowed(self.shown_text());
         }
         let mut text = self.text.clone();
         text.extend(
@@ -1174,7 +1198,32 @@ impl<M: Media> Bus<M> {
                 .remaining_text_addresses()
                 .map(|address| self.read_text_dma(address)),
         );
+        let end = (1..=text.len() / self.crtc.geometry().bytes_per_row().max(1)).find_map(|rows| {
+            let end = rows * self.crtc.geometry().bytes_per_row();
+            self.special_control(&text[..end])
+                .is_some_and(|control| control & 3 != 0)
+                .then_some(end)
+        });
+        text.truncate(end.unwrap_or(text.len()));
         Cow::Owned(text)
+    }
+
+    /// The special control character of the row that `text` has just completed:
+    /// bit 1 ends the display below the row, bit 0 the transfer. It takes the
+    /// place of an attribute, at a column that does not exist.
+    fn special_control(&self, text: &[u8]) -> Option<u8> {
+        let geometry = self.crtc.geometry();
+        let stride = geometry.bytes_per_row();
+        let row = text.len().checked_sub(1)? / stride;
+        if !text.len().is_multiple_of(stride) || row >= usize::from(geometry.fetched_rows()) {
+            return None;
+        }
+        text[row * stride + usize::from(geometry.columns)..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find(|pair| pair[0] & 0x7f == SPECIAL_CONTROL)
+            .map(|pair| pair[1])
     }
 
     fn read_text_dma(&self, address: u16) -> u8 {
@@ -1192,6 +1241,14 @@ impl<M: Media> Bus<M> {
         if let Some(transfer) = self.dma.request_text_byte(wait) {
             self.text.push(self.read_text_dma(transfer.address()));
             self.dma.complete_text_byte(transfer);
+            let control = self.special_control(&self.text).unwrap_or(0);
+            if control & 2 != 0 {
+                let end = self.text.len() as u32;
+                self.additions.0.text_end.get_or_insert(end);
+            }
+            if control & 1 != 0 {
+                return;
+            }
             let half_period = u64::from(transfer.cpu_wait_tstates())
                 * self.profile.main_cpu_clock.guest_ticks_per_tstate();
             self.dma_next = at.checked_advance(2 * half_period);
@@ -1262,6 +1319,18 @@ impl<M: Media> Bus<M> {
     }
 }
 
+/// The position of an attribute pair that is a special control character.
+pub(crate) const SPECIAL_CONTROL: u8 = 0x60;
+
+/// The FA decodes some old ports only in part, so that they repeat.
+fn decoded_main_port(port: u16) -> u8 {
+    match port as u8 {
+        0x10..=0x1f => 0x10,
+        port @ 0x20..=0x2f => port & 0x21,
+        port => port,
+    }
+}
+
 /// Main-CPU ports that only report keys, the calendar, sound flags or the
 /// CRTC. Port 40h changes at a scanline or with the calendar's output.
 pub(crate) fn is_status_port(port: u16) -> bool {
@@ -1271,7 +1340,7 @@ pub(crate) fn is_status_port(port: u16) -> bool {
 /// Main-CPU ports of the sound chip and the calendar, which can move
 /// `Deadlines::input_change`.
 pub(crate) fn moves_input_change(port: u16) -> bool {
-    matches!(port as u8, 0x10 | 0x40 | 0x44..=0x47)
+    matches!(decoded_main_port(port), 0x10 | 0x40 | 0x44..=0x47)
 }
 
 fn pio_port(port: u8) -> Port {

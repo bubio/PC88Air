@@ -155,6 +155,7 @@ fn characters_repeat_each_font_row_on_two_lines() {
         (Monitor::Khz24, MONO),
         (Monitor::Khz15, MONO),
         (Monitor::Khz24, NO_ATTRIBUTES),
+        (Monitor::Khz24, NO_ATTRIBUTES | COLOR),
     ] {
         let frame = Text {
             monitor,
@@ -506,21 +507,45 @@ fn four_hundred_lines_show_blue_above_red() {
         ports: &[(0x31, 0x08)],
         ..PLAIN
     };
-    let frame = draw_and_run(&text, [0x81, 0x42, 0x24]);
-    assert_eq!(cell(&frame, 0, 0), (0x81, WHITE));
-    assert_eq!(cell(&frame, 0, 1), (0, 0));
-    assert_eq!(cell(&frame, 0, 199), (0x01, WHITE));
-    assert_eq!(cell(&frame, 0, 200), (0x42, WHITE));
-    assert_eq!(cell(&frame, 0, 399), (0, 0));
-    // A 15 kHz monitor has only 200 lines.
-    let frame = draw_and_run(
-        &Text {
-            monitor: Monitor::Khz15,
-            ..text
-        },
-        [0x81, 0x42, 0x24],
-    );
-    assert_eq!(cell(&frame, 0, 1), (0xe7, WHITE));
+    for monitor in [Monitor::Khz24, Monitor::Khz15] {
+        let frame = draw_and_run(&Text { monitor, ..text }, [0x81, 0x42, 0x24]);
+        for (line, expected) in [
+            (0, (0x81, WHITE)),
+            (1, (0, 0)),
+            (199, (0x01, WHITE)),
+            (200, (0x42, WHITE)),
+            (399, (0, 0)),
+        ] {
+            assert_eq!(cell(&frame, 0, line), expected, "{monitor:?} {line}");
+        }
+    }
+}
+
+#[test]
+fn a_15_khz_monitor_switches_between_200_and_400_lines() {
+    let text = Text {
+        monitor: Monitor::Khz15,
+        rows: &[(b"\0A", &[])],
+        ports: &[(0x31, 0x08)],
+        ..PLAIN
+    };
+    let mut machine = text.machine();
+    draw(&mut machine, 0, [0x81, 0, 0]);
+    machine.run_frames(1, |_| {}).unwrap();
+    // Each mode is drawn over the other, and twice to reuse its lines.
+    for (port31, second) in [(0x08, 0), (0x09, 0x81), (0x08, 0), (0x00, 0), (0x08, 0)] {
+        machine.write_main_port(0x31, port31);
+        for _ in 0..3 {
+            machine.run_frames(1, |_| {}).unwrap();
+            let frame = machine.latest_frame().unwrap();
+            let first = if port31 == 0 { 0 } else { 0x81 };
+            assert_eq!(cell(frame, 0, 0).0, first, "{port31:02x}");
+            assert_eq!(cell(frame, 0, 1).0, second, "{port31:02x}");
+            // The characters still take two lines for each of their rows.
+            assert_eq!(cell(frame, 1, 0).0, 0x41);
+            assert_eq!(cell(frame, 1, 1).0, 0x41);
+        }
+    }
 }
 
 #[test]
@@ -819,9 +844,13 @@ fn port_52_sets_the_monochrome_background_from_bits_4_to_6_in_digital_mode() {
         // The other bits have no effect.
         assert_eq!(background(&[(0x52, color << 4 | 0x8f)]), expected);
     }
-    // Analog mode takes it from port 54h with bit 7, and ignores port 52h.
+    // Analog mode takes it from port 54h with bit 7. Each mode keeps its own
+    // while the other is on.
     let analog = [(0x32, 0x20), (0x54, 0x87), (0x54, 0xc0), (0x52, 0x70)];
     assert_eq!(background(&analog), COLORS[1]);
+    assert_eq!(background(&[&analog[..], &[(0x32, 0)]].concat()), WHITE);
+    let back = [(0x32, 0), (0x52, 0x20), (0x32, 0x20)];
+    assert_eq!(background(&[&analog[..], &back].concat()), COLORS[1]);
 }
 
 /// Monochrome graphics follow Bubilator88Core's `FrameCompositor`.
@@ -883,7 +912,12 @@ fn only_analog_mode_changes_the_colors_of_monochrome_graphics() {
     // Palette 2 becomes green, by digital or analog writes.
     let [graphics, character] = mono_cells(&text, &[(0x56, 4)]);
     assert_eq!((graphics.1, character.1), (COLORS[2], COLORS[2]));
-    let analog = [(0x32, 0x20), (0x56, 0x00), (0x56, 0x47)];
+    let blue_background = [(0x54, 0x87), (0x54, 0xc0)];
+    let analog = [
+        &[(0x32, 0x20), (0x56, 0x00), (0x56, 0x47)],
+        &blue_background[..],
+    ]
+    .concat();
     let [graphics, character] = mono_cells(&text, &analog);
     assert_eq!((graphics.1, character.1), (COLORS[4], COLORS[4]));
 }
@@ -1018,4 +1052,120 @@ fn screen_text_reads_every_row_while_the_text_dma_is_running() {
     machine.write_main_memory(0xf000, b'0');
     machine.write_main_memory(0xf000 + 88 * 24, b'1');
     assert_eq!(machine.screen_text(), expected.replace("Y Y", "1 Y"));
+}
+
+/// Which of the first rows of the screen show their character, over the frames
+/// that follow each other.
+fn rows_shown<const ROWS: usize>(text: &Text, frames: usize) -> Vec<[u8; ROWS]> {
+    let mut machine = text.machine();
+    machine.run_frames(1, |_| {}).unwrap();
+    (0..frames)
+        .map(|_| {
+            machine.run_frames(1, |_| {}).unwrap();
+            let frame = machine.latest_frame().unwrap();
+            std::array::from_fn(|row| cell(frame, 0, row * 16).0)
+        })
+        .collect()
+}
+
+#[test]
+fn special_control_characters_end_the_display_or_the_transfer() {
+    // Row 1 holds the control character, after an attribute that reverses.
+    let screen = |display_mode, position, control, count: usize| {
+        let pairs = [(0, 4), (position, control)];
+        let rows: [Row; 5] = [
+            (b"A", &[]),
+            (b"B", &pairs),
+            (b"C", &[(0, 0), (1, 0)]),
+            (b"D", &[(0, 0)]),
+            (b"E", &[(0, 0)]),
+        ];
+        rows_shown::<5>(
+            &Text {
+                display_mode,
+                rows: &rows,
+                ..PLAIN
+            },
+            count,
+        )
+    };
+    let all = [0x41, !0x42, 0x43, 0x44, 0x45];
+    let stopped = [0x41, !0x42, 0, 0, 0];
+    for mode in [MONO, COLOR] {
+        for position in [0x60, 0xe0] {
+            assert_eq!(screen(mode, position, 2, 3), [stopped; 3]);
+            // Bit 2 does nothing, and nor does an empty control character.
+            assert_eq!(screen(mode, position, 4, 2), [all; 2]);
+            assert_eq!(screen(mode, position, 0, 2), [all; 2]);
+            // The next frame goes on with the row below the end.
+            for control in [1, 3] {
+                assert_eq!(
+                    screen(mode, position, control, 3),
+                    [stopped, [0x43, 0x44, 0x45, 0, 0], stopped],
+                    "{control}"
+                );
+            }
+        }
+        // Another position is an ordinary attribute.
+        assert_eq!(screen(mode, 0x61, 3, 2), [all; 2]);
+    }
+}
+
+#[test]
+fn a_special_control_character_is_not_an_attribute() {
+    // Its slot comes first, and the values that follow keep their positions.
+    let text = Text {
+        rows: &[(b"AB", &[(0x60, 4), (0, 0), (1, 4)])],
+        ..PLAIN
+    };
+    let frame = text.frame();
+    assert_eq!(cell(&frame, 0, 0), (0x41, WHITE));
+    assert_eq!(cell(&frame, 1, 0), (!0x42, WHITE));
+}
+
+#[test]
+fn rows_below_the_end_of_the_display_have_no_text_or_attributes() {
+    let text = Text {
+        rows: &[(b"A", &[(0, 4), (0x60, 2)]), (b"B", &[(0, 4)])],
+        ..PLAIN
+    };
+    let mut machine = text.machine();
+    for _ in 0..2 {
+        machine.run_frames(1, |_| {}).unwrap();
+        let screen = machine.screen_text();
+        assert!(screen.starts_with("A\n\n\n"), "{screen}");
+    }
+    let after_the_transfer = machine.tick().value() + 100_000;
+    machine
+        .run_until(GuestTick::new(after_the_transfer), |_| {})
+        .unwrap();
+    assert!(machine.screen_text().starts_with("A\n\n\n"));
+    assert_eq!(machine.text_glyph(0, 0), Some(0x41));
+    assert_eq!(machine.text_glyph(0, 16), None);
+    // Without bits 0 and 1, the text goes on while the DMA fetches it.
+    for control in [0, 4] {
+        let mut machine = Text {
+            rows: &[
+                (b"A", &[(0x60, control)]),
+                (b"B", &[(0x60, 2)]),
+                (b"C", &[]),
+            ],
+            ..PLAIN
+        }
+        .machine();
+        machine.run_frames(2, |_| {}).unwrap();
+        assert!(machine.screen_text().starts_with("A\nB\n\n"));
+        let frame = machine.latest_frame().unwrap();
+        let shown = [0, 16, 32].map(|line| cell(frame, 0, line).0);
+        assert_eq!(shown, [0x41, 0x42, 0]);
+    }
+    // The reversal of the whole screen still fills them.
+    let ports = [(0x31, 0x19), (0x51, 0x21)];
+    let frame = Text {
+        ports: &ports,
+        ..text
+    }
+    .frame();
+    assert_eq!(cell(&frame, 0, 0), (0x41, WHITE));
+    assert_eq!(cell(&frame, 0, 16), (0xff, WHITE));
 }

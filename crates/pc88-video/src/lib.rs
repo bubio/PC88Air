@@ -33,7 +33,8 @@ pub struct Rgb {
 }
 
 impl Rgb {
-    fn digital(bits: u8) -> Self {
+    /// One of the eight digital colors: blue, red and green are bits 0 to 2.
+    pub fn digital(bits: u8) -> Self {
         Self {
             red: if bits & 2 != 0 { 7 } else { 0 },
             green: if bits & 4 != 0 { 7 } else { 0 },
@@ -211,14 +212,7 @@ impl Video {
         true
     }
 
-    /// Port 52h: blue, red and green are bits 4 to 6. In analog mode, the
-    /// background is set through port 54h instead.
-    pub fn write_background(&mut self, value: u8, analog: bool) {
-        if !analog {
-            self.background = Rgb::digital(value >> 4);
-        }
-    }
-
+    /// The palette and the background of analog mode, set through port 54h.
     pub fn colors(&self) -> ([Rgb; 8], Rgb) {
         (self.palette, self.background)
     }

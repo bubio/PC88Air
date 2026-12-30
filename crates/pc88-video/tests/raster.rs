@@ -178,16 +178,19 @@ fn analog_writes_fill_two_components_or_green_and_only_index_0_reaches_the_backg
     // Bits 7 and 6 aside, BAh is red 7, blue 2 and FDh is green 5.
     for (index, background) in [(0, false), (0, true), (1, false), (1, true), (7, true)] {
         let mut video = Video::default();
-        video.write_background(0x60, false);
         video.write_palette(index, 4, false);
         let (mut palette, mut border) = video.colors();
-        assert_eq!((palette[index], border), (rgb(0, 7, 0), rgb(7, 7, 0)));
+        assert_eq!((palette[index], border), (rgb(0, 7, 0), Rgb::default()));
 
         let flag = if background { 0x80 } else { 0 };
-        for (value, change) in [(0x3a, rgb(7, 7, 2)), (0x7d, rgb(7, 5, 2))] {
+        // The background has no green before the second write.
+        for (value, change, first) in [
+            (0x3a, rgb(7, 7, 2), rgb(7, 0, 2)),
+            (0x7d, rgb(7, 5, 2), rgb(7, 5, 2)),
+        ] {
             video.write_palette(index, value | flag, true);
             if index == 0 && background {
-                border = change;
+                border = first;
             } else {
                 palette[index] = change;
             }
