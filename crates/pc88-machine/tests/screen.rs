@@ -993,3 +993,29 @@ fn the_palette_changes_only_color_0_of_text_on_a_color_screen() {
         }
     }
 }
+
+#[test]
+fn screen_text_reads_every_row_while_the_text_dma_is_running() {
+    // Each row shows its letter, a semigraphic cell and the letter again.
+    let characters: Vec<[u8; 3]> = (b'A'..).take(25).map(|letter| [letter; 3]).collect();
+    let rows: Vec<Row> = characters
+        .iter()
+        .map(|row| (&row[..], &[(0, 0), (1, 0x80), (2, 0)][..]))
+        .collect();
+    let mut machine = Text {
+        rows: &rows,
+        ..PLAIN
+    }
+    .machine();
+    let expected: String = ('A'..).take(25).map(|c| format!("{c} {c}\n")).collect();
+    machine.run_frames(2, |_| {}).unwrap();
+    let fetched = machine.text_dma_bytes().len();
+    assert!((1..88 * 25).contains(&fetched), "{fetched} bytes");
+    assert_eq!(machine.screen_text(), expected);
+
+    // Reading does not fetch, and a byte fetched already keeps its old value.
+    assert_eq!(machine.text_dma_bytes().len(), fetched);
+    machine.write_main_memory(0xf000, b'0');
+    machine.write_main_memory(0xf000 + 88 * 24, b'1');
+    assert_eq!(machine.screen_text(), expected.replace("Y Y", "1 Y"));
+}

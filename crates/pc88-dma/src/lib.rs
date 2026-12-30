@@ -158,6 +158,17 @@ impl Dma {
         Some((self.channels[TEXT_CHANNEL].address, length))
     }
 
+    /// The addresses that text DMA has yet to read before its block ends.
+    pub fn remaining_text_addresses(&self) -> impl Iterator<Item = u16> {
+        let end = if self.text_block_done {
+            0
+        } else {
+            self.text_transfer_len().unwrap_or(0)
+        };
+        let first = self.channels[TEXT_CHANNEL].address;
+        (usize::from(self.text_offset)..end).map(move |offset| first.wrapping_add(offset as u16))
+    }
+
     fn register(port: u8) -> Option<(usize, bool)> {
         (0x60..=0x67)
             .contains(&port)

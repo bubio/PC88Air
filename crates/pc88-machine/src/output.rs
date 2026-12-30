@@ -108,6 +108,7 @@ impl<M: Media> Machine<M> {
 
     pub fn screen_text(&self) -> String {
         let bus = &self.bus;
+        let text = bus.whole_text();
         let geometry = bus.crtc.geometry();
         let columns = usize::from(geometry.columns);
         let stride = columns + 2 * usize::from(geometry.attributes_per_row);
@@ -115,11 +116,11 @@ impl<M: Media> Machine<M> {
         let mut decoded = VideoOutput::default();
         let mut output = String::new();
         for row in 0..usize::from(geometry.fetched_rows()) {
-            decoded.load_attributes(bus, row);
+            decoded.load_attributes(bus, &text, row);
             let start = row * stride;
             let mut line = String::new();
             for column in (0..columns.min(decoded.attributes.len())).step_by(column_step) {
-                let byte = bus.text.get(start + column).copied().unwrap_or_default();
+                let byte = text.get(start + column).copied().unwrap_or_default();
                 let ch = if decoded.attributes[column] & 0x10 != 0 {
                     ' '
                 } else {
@@ -308,7 +309,7 @@ impl VideoOutput {
             usize::MAX
         };
         if self.attribute_row != Some(row) {
-            self.load_attributes(bus, row);
+            self.load_attributes(bus, &bus.text, row);
         }
         let mode = bus.raster_mode();
         let (palette, background) = bus.video.colors();
@@ -561,14 +562,13 @@ impl VideoOutput {
         }
     }
 
-    fn load_attributes<M: Media>(&mut self, bus: &Bus<M>, row: usize) {
+    fn load_attributes<M: Media>(&mut self, bus: &Bus<M>, text: &[u8], row: usize) {
         self.attribute_row = Some(row);
         let geometry = bus.crtc.geometry();
         let columns = usize::from(geometry.columns);
         let bytes = 2 * usize::from(geometry.attributes_per_row);
         let start = row * (columns + bytes) + columns;
-        let pairs = bus
-            .text
+        let pairs = text
             .get(start..start + bytes)
             .unwrap_or_default()
             .as_chunks::<2>()

@@ -22,10 +22,10 @@ fn session(program: &[u8]) -> Session {
 }
 
 /// The built-in boot ROM without a disk writes a notice on the text screen.
-fn notice() -> Session {
+fn notice(cpu_clock: CpuClock) -> Session {
     Session::new(
         BootConfig {
-            cpu_clock: CpuClock::Mhz8,
+            cpu_clock,
             ..BootConfig::default()
         },
         SessionMode::Headless,
@@ -225,28 +225,31 @@ fn a_stop_names_the_physical_place_when_the_address_does_not() {
 
 #[test]
 fn waiting_for_text_reports_the_frame_that_showed_it() {
-    let mut session = notice();
-    let found = ok(&mut session, "wait_for", json!({"text":"D88 disk"}));
-    let frames = session.snapshot().frame_count;
-    assert!(frames > 0);
-    assert_eq!(
-        found,
-        format!("Found \"D88 disk\" after {frames} frame(s).")
-    );
-    let screen = ok(&mut session, "read_text", json!({}));
-    assert!(screen.contains("D88 disk"), "{screen}");
-    assert_eq!(
-        ok(&mut session, "wait_for", json!({"text":"D88 disk"})),
-        "Found \"D88 disk\" after 0 frame(s)."
-    );
-    assert_eq!(
-        refused(
-            &mut session,
-            "wait_for",
-            json!({"text":"no such","max_frames":2})
-        ),
-        "Gave up after 2 frame(s) waiting for \"no such\"."
-    );
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let mut session = notice(clock);
+        let found = ok(&mut session, "wait_for", json!({"text":"D88 disk"}));
+        let frames = session.snapshot().frame_count;
+        assert!(frames > 0);
+        assert_eq!(
+            found,
+            format!("Found \"D88 disk\" after {frames} frame(s).")
+        );
+        let screen = ok(&mut session, "read_text", json!({}));
+        assert!(screen.contains("D88 disk"), "{screen}");
+        assert_eq!(
+            ok(&mut session, "wait_for", json!({"text":"D88 disk"})),
+            "Found \"D88 disk\" after 0 frame(s)."
+        );
+        assert_eq!(
+            refused(
+                &mut session,
+                "wait_for",
+                json!({"text":"no such","max_frames":2})
+            ),
+            "Gave up after 2 frame(s) waiting for \"no such\"."
+        );
+    }
+    let mut session = notice(CpuClock::Mhz8);
     let region = json!({"x":0,"y":0,"width":1,"height":1});
     for (arguments, error) in [
         (json!({"text":""}), "text must not be empty."),
@@ -266,7 +269,7 @@ fn waiting_for_text_reports_the_frame_that_showed_it() {
 #[test]
 fn a_settled_screen_is_counted_from_its_last_change() {
     const STABLE: usize = 9;
-    let mut reference = notice();
+    let mut reference = notice(CpuClock::Mhz8);
     let mut screens = Vec::new();
     for _ in 0..60 {
         screens.push(reference.observe_screen().value.pixels);
@@ -279,7 +282,7 @@ fn a_settled_screen_is_counted_from_its_last_change() {
         .unwrap();
     assert!(first < STABLE && settled > STABLE, "{first}, {settled}");
 
-    let mut session = notice();
+    let mut session = notice(CpuClock::Mhz8);
     let report = ok(&mut session, "wait_for", json!({"changed":true}));
     let lines: Vec<_> = report.lines().collect();
     assert_eq!(
@@ -289,7 +292,7 @@ fn a_settled_screen_is_counted_from_its_last_change() {
     assert!(lines[1].starts_with("Region 0,0 640x400 hash "));
     assert!(lines[1].ends_with(&format!(" at frame {first}.")));
 
-    let mut session = notice();
+    let mut session = notice(CpuClock::Mhz8);
     let report = ok(&mut session, "wait_for", json!({"stable_frames":STABLE}));
     assert_eq!(
         report.lines().next().unwrap(),

@@ -129,3 +129,24 @@ fn the_text_block_is_one_byte_longer_than_the_count_and_needs_the_channel() {
     assert_eq!(dma.text_transfer_len(), None);
     assert_eq!(dma.text_block(), None);
 }
+
+#[test]
+fn the_remaining_addresses_shrink_until_the_block_ends() {
+    let remaining = |dma: &Dma| dma.remaining_text_addresses().collect::<Vec<_>>();
+    let mut dma = Dma::default();
+    for (port, value) in [(0x64, 0xff), (0x64, 0xff), (0x65, 2), (0x65, 0x80)] {
+        dma.write_port(port, value);
+    }
+    assert_eq!(remaining(&dma), []);
+    dma.write_port(0x68, 0x84);
+    for expected in [&[0xffff, 0, 1][..], &[0, 1], &[1]] {
+        assert_eq!(remaining(&dma), expected);
+        let transfer = dma.request_text_byte(4).unwrap();
+        // A requested byte has not arrived yet.
+        assert_eq!(remaining(&dma), expected);
+        assert!(dma.complete_text_byte(transfer));
+    }
+    assert_eq!(remaining(&dma), []);
+    dma.begin_vertical_retrace();
+    assert_eq!(remaining(&dma), [0xffff, 0, 1]);
+}

@@ -1,5 +1,6 @@
 //! PC-8801FA memory decoding and machine-side device wiring.
 
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 
 use pc88_crtc::{Crtc, Event};
@@ -1160,17 +1161,36 @@ impl<M: Media> Bus<M> {
         }
     }
 
+    /// The text bytes of the current transfer. A transfer outlasts the vertical
+    /// retrace and so the frame boundary, where hosts observe the guest, so the
+    /// bytes it has not fetched yet are read as the RAM holds them now.
+    pub(crate) fn whole_text(&self) -> Cow<'_, [u8]> {
+        if self.dma_next.is_none() {
+            return Cow::Borrowed(&self.text);
+        }
+        let mut text = self.text.clone();
+        text.extend(
+            self.dma
+                .remaining_text_addresses()
+                .map(|address| self.read_text_dma(address)),
+        );
+        Cow::Owned(text)
+    }
+
+    fn read_text_dma(&self, address: u16) -> u8 {
+        let address = usize::from(address);
+        if address >= 0xf000 {
+            self.text_ram[address - 0xf000]
+        } else {
+            self.main_ram[address]
+        }
+    }
+
     fn text_dma(&mut self, at: GuestTick) {
         let wait = 4;
         self.dma_next = None;
         if let Some(transfer) = self.dma.request_text_byte(wait) {
-            let address = usize::from(transfer.address());
-            let value = if address >= 0xf000 {
-                self.text_ram[address - 0xf000]
-            } else {
-                self.main_ram[address]
-            };
-            self.text.push(value);
+            self.text.push(self.read_text_dma(transfer.address()));
             self.dma.complete_text_byte(transfer);
             let half_period = u64::from(transfer.cpu_wait_tstates())
                 * self.profile.main_cpu_clock.guest_ticks_per_tstate();
