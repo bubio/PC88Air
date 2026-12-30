@@ -823,3 +823,139 @@ fn port_52_sets_the_monochrome_background_from_bits_4_to_6_in_digital_mode() {
     let analog = [(0x32, 0x20), (0x54, 0x87), (0x54, 0xc0), (0x52, 0x70)];
     assert_eq!(background(&analog), COLORS[1]);
 }
+
+/// Monochrome graphics follow Bubilator88Core's `FrameCompositor`.
+const MONO_GRAPHICS: &[(u16, u8)] = &[(0x31, 0x09), (0x52, BLUE)];
+
+/// The dots and the color of the first two cells over a blue background.
+fn mono_cells(text: &Text, more: &[(u16, u8)]) -> [(u8, u32); 2] {
+    let ports = [MONO_GRAPHICS, more].concat();
+    let frame = draw_and_run(
+        &Text {
+            ports: &ports,
+            ..*text
+        },
+        [0x81, 0, 0],
+    );
+    [0, 1].map(|column| cell_on(&frame, column, 0, COLORS[1]))
+}
+
+#[test]
+fn hiding_the_text_keeps_its_attributes_on_monochrome_graphics() {
+    let text = Text {
+        display_mode: COLOR,
+        rows: &[(b"GG", &[(0, 0x48), (1, 0x04)])],
+        ..PLAIN
+    };
+    let red = COLORS[2];
+    assert_eq!(mono_cells(&text, &[(0x53, 1)]), [(0x81, red), (0xff, red)]);
+    // The colors stay with monochrome text, which is white.
+    let mono_text = Text { port30: 3, ..text };
+    assert_eq!(
+        mono_cells(&mono_text, &[(0x53, 1)]),
+        [(0x81, red), (0xff, red)]
+    );
+    // A block cursor still reverses its cell.
+    let cursor = [(0x53, 1), (0x51, 0x81), (0x50, 0), (0x50, 0)];
+    let ports = [MONO_GRAPHICS, &cursor].concat();
+    let mut machine = Text {
+        ports: &ports,
+        ..text
+    }
+    .machine();
+    draw(&mut machine, 0, [0x81, 0, 0]);
+    let mut masks = Vec::new();
+    for _ in 0..40 {
+        machine.run_frames(1, |_| {}).unwrap();
+        let frame = machine.latest_frame().unwrap();
+        masks.push(cell_on(frame, 0, 0, COLORS[1]).0);
+    }
+    assert!(masks.contains(&0x7e) && masks.contains(&0x81));
+}
+
+#[test]
+fn only_analog_mode_changes_the_colors_of_monochrome_graphics() {
+    let text = Text {
+        display_mode: COLOR,
+        rows: &[(b"\0G", &[(0, 0x48)])],
+        ..PLAIN
+    };
+    // Palette 2 becomes green, by digital or analog writes.
+    let [graphics, character] = mono_cells(&text, &[(0x56, 4)]);
+    assert_eq!((graphics.1, character.1), (COLORS[2], COLORS[2]));
+    let analog = [(0x32, 0x20), (0x56, 0x00), (0x56, 0x47)];
+    let [graphics, character] = mono_cells(&text, &analog);
+    assert_eq!((graphics.1, character.1), (COLORS[4], COLORS[4]));
+}
+
+#[test]
+fn color_0_is_black_for_graphics_and_the_background_for_characters() {
+    let text = Text {
+        display_mode: COLOR,
+        rows: &[(b"\0G", &[(0, 0x08)])],
+        ..PLAIN
+    };
+    assert_eq!(mono_cells(&text, &[]), [(0x81, COLORS[0]), (0, COLORS[1])]);
+}
+
+#[test]
+fn reversing_the_screen_affects_monochrome_graphics_only_without_text() {
+    let text = Text {
+        rows: &[(b"\0G", &[])],
+        ..PLAIN
+    };
+    // Command 21h starts the display reversed.
+    let normal = [(0x81, WHITE), (b'G', WHITE)];
+    assert_eq!(mono_cells(&text, &[(0x51, 0x21)]), normal);
+    assert_eq!(
+        mono_cells(&text, &[(0x51, 0x21), (0x53, 1)]),
+        [(0x81, WHITE), (0, COLORS[1])]
+    );
+    // Without the text DMA, there are no attributes.
+    assert_eq!(
+        mono_cells(&text, &[(0x51, 0x21), (0x68, 0)]),
+        [(0x7e, WHITE), (0xff, WHITE)]
+    );
+    assert_eq!(
+        mono_cells(&text, &[(0x68, 0)]),
+        [(0x81, WHITE), (0, COLORS[1])]
+    );
+    // Color graphics leave the reversal to the characters.
+    let ports = [(0x31, 0x19), (0x51, 0x21)];
+    let frame = Text {
+        ports: &ports,
+        ..text
+    }
+    .frame();
+    assert_eq!(cell(&frame, 1, 0).0, !b'G');
+}
+
+#[test]
+fn a_stopped_crtc_draws_monochrome_graphics_in_black_or_white() {
+    let text = Text {
+        display_mode: COLOR,
+        rows: &[(b"GG", &[(0, 0x4c)])],
+        ..PLAIN
+    };
+    for (port30, color) in [(1, COLORS[0]), (3, WHITE)] {
+        let text = Text { port30, ..text };
+        for command in [(0x51, 0x21), (0x51, 0x20)] {
+            assert_eq!(
+                mono_cells(&text, &[command, (0x51, 0)]),
+                [(0x81, color), (0, COLORS[1])]
+            );
+        }
+    }
+}
+
+#[test]
+fn the_background_of_port_52_is_for_monochrome_screens_only() {
+    for (port31, expected) in [(0x01, COLORS[1]), (0x11, 0), (0x19, 0)] {
+        let frame = Text {
+            ports: &[(0x31, port31), (0x52, BLUE)],
+            ..PLAIN
+        }
+        .frame();
+        assert_eq!(frame.pixels[0], expected, "{port31:02X}");
+    }
+}

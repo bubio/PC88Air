@@ -9,6 +9,9 @@ use crate::bus::Bus;
 use crate::{GuestTick, Machine, Monitor, RunError};
 
 const HEIGHT: usize = 400;
+const DIGITAL_COLORS: [u32; 8] = [
+    0x000000, 0x0000ff, 0xff0000, 0xff00ff, 0x00ff00, 0x00ffff, 0xffff00, 0xffffff,
+];
 /// Each bit of a nibble doubled into a byte, most significant first.
 const DOUBLED_NIBBLE: [u8; 16] = {
     let mut table = [0; 16];
@@ -300,16 +303,29 @@ impl VideoOutput {
         }
         let mode = bus.raster_mode();
         let (palette, background) = bus.video.colors();
-        let palette = palette.map(|color| xrgb(color.channels()));
-        let background = xrgb(background.channels());
+        let mut palette = palette.map(|color| xrgb(color.channels()));
+        let mut background = xrgb(background.channels());
         let text_visible = bus.text_visible();
+        let mono_graphics = bus.port31 & 0x10 == 0;
+        if mono_graphics {
+            // Only analog mode lets the palette change the attributes' colors.
+            if bus.port32 & 0x20 == 0 {
+                palette = DIGITAL_COLORS;
+            }
+            if mode.is_none() {
+                palette[0] = background;
+            }
+        } else {
+            // Color graphics that are off leave black.
+            background = 0;
+        }
         let columns = usize::from(geometry.columns);
         let wide = bus.port30 & 1 == 0;
         let color_text = bus.port30 & 2 == 0;
         let draws_text = text_visible && geometry.display_mode & 7 != 3;
         let stride = columns + usize::from(geometry.attributes_per_row) * 2;
         let cursor = bus.crtc.cursor().filter(|_| !bus.crtc.cursor_blink_off());
-        let reverse_display = bus.crtc.reverse_display();
+        let mut reverse_display = bus.crtc.reverse_display();
         let block_cursor_mode = bus.crtc.cursor_mode() & 2 != 0;
         let text_row = bus.text.get(row * stride..).unwrap_or_default();
         let text_len = if draws_text {
@@ -317,13 +333,31 @@ impl VideoOutput {
         } else {
             0
         };
+        let mut attributes = [0xe0; 80];
+        let mut cursor = cursor.filter(|&(_, cy)| usize::from(cy) == row);
+        if !mono_graphics {
+            if text_visible {
+                attributes = self.attributes;
+            }
+        } else if !bus.crtc_active() {
+            // A stopped CRTC colors the graphics with 0, or white with
+            // monochrome text.
+            if color_text {
+                attributes = [0; 80];
+            }
+            reverse_display = false;
+            cursor = None;
+        } else if bus.text.is_empty() {
+            cursor = None;
+        } else {
+            // Port 53h hides the characters but not their attributes, and
+            // these do not follow the reversal of the whole screen.
+            attributes = self.attributes;
+            reverse_display = false;
+        }
         let mut cells = Cells {
             text: [0; 80],
-            attributes: if text_visible {
-                self.attributes
-            } else {
-                [0xe0; 80]
-            },
+            attributes,
         };
         cells.text[..text_len].copy_from_slice(&text_row[..text_len]);
         if self.lines.is_empty() {
@@ -345,9 +379,7 @@ impl VideoOutput {
             color_text,
             reverse_display,
             block_cursor_mode,
-            cursor_column: cursor
-                .filter(|&(_, cy)| usize::from(cy) == row)
-                .map(|(cx, _)| cx),
+            cursor_column: cursor.map(|(cx, _)| cx),
             font_row,
             first: cell_line == 0,
             last: cell_line + 1 == span,
@@ -455,12 +487,9 @@ impl VideoOutput {
             let cursor_here = cursor_column.is_some_and(|cx| usize::from(cx) == x);
             let block_cursor = cursor_here && block_cursor_mode;
             let reverse = (attr & 1 != 0) ^ reverse_display ^ block_cursor;
-            let ink = palette[if color_text {
-                usize::from(attr >> 5)
-            } else {
-                7
-            }];
+            let color = usize::from(attr >> 5);
             if graphics && mono {
+                let ink = palette[color];
                 for (pixel, value) in cell.iter_mut().zip(source.to_le_bytes()) {
                     if (value != 0) ^ reverse {
                         *pixel = ink;
@@ -497,7 +526,12 @@ impl VideoOutput {
                 };
                 bits = DOUBLED_NIBBLE[usize::from(half)];
             }
-            let ink = if reverse && mono { background } else { ink };
+            let color = if color_text { color } else { 7 };
+            let ink = if mono && (reverse || color == 0) {
+                background
+            } else {
+                palette[color]
+            };
             for (index, pixel) in cell.iter_mut().enumerate() {
                 if bits & (0x80 >> index) != 0 {
                     *pixel = ink;

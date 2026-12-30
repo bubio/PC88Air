@@ -116,8 +116,8 @@ pub(crate) struct Bus<M> {
     dma_next: Option<GuestTick>,
     port10: u8,
     pub(crate) port30: u8,
-    port31: u8,
-    port32: u8,
+    pub(crate) port31: u8,
+    pub(crate) port32: u8,
     port40: u8,
     alu1: u8,
     alu2: u8,
@@ -563,7 +563,11 @@ impl<M: Media> Bus<M> {
     }
 
     pub(crate) fn text_visible(&self) -> bool {
-        self.layers & 1 == 0 && self.crtc.read_status() & 0x10 != 0
+        self.layers & 1 == 0 && self.crtc_active()
+    }
+
+    pub(crate) fn crtc_active(&self) -> bool {
+        self.crtc.read_status() & 0x10 != 0
     }
 
     pub(crate) fn text_glyph(&self, column: usize, line: usize) -> Option<u8> {
