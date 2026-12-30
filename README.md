@@ -58,7 +58,7 @@ The one battery we can't include is the PC-8801 BIOS ROM. PC88Air has a small bo
 ## Why PC88Air
 
 - **Written in Rust.** The CPUs, video, sound and disk drives are all Rust. SDL3 only connects them to your screen, speakers and keyboard.
-- **Light on the CPU.** Even a ten-year-old laptop runs it with ease.
+- **Light on the CPU.** It runs even on a laptop from about 20 years ago (a 2007 MacBook Pro with a Core 2 Duo), and on a Raspberry Pi Zero 2 W.
 - **Small footprint.** The download is under 5 MB, games included. The emulator is a single executable, and it runs in less than 50 MB of memory.
 
 ## Quick Start
@@ -67,15 +67,15 @@ The one battery we can't include is the PC-8801 BIOS ROM. PC88Air has a small bo
 
    | System | File | Start |
    | --- | --- | --- |
-   | Windows x64 | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
-   | 32-bit Windows | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
-   | macOS 12 or later (Apple silicon) | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
-   | macOS 12 or later (Intel) | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
-   | Linux x64 (Ubuntu 22.04 or later) | `pc88air-<version>-linux-x64.zip` | `./pc88air` |
-   | Linux arm64, 64-bit Raspberry Pi OS (Bookworm or later) | `pc88air-<version>-linux-arm64.zip` | `./pc88air` |
-   | 32-bit Raspberry Pi OS (Bookworm or later) | `pc88air-<version>-linux-armhf.zip` | `./pc88air` |
+   | Windows 64-bit | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
+   | Windows 32-bit | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
+   | macOS Apple silicon (macOS 12 or later) | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
+   | macOS Intel (macOS 12 or later) | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
+   | Linux 64-bit (Ubuntu 22.04 or later) | `pc88air-<version>-linux-x64.zip` | `./pc88air` |
+   | Linux ARM 64-bit (Ubuntu 22.04 or later, Raspberry Pi OS 64-bit Bookworm or later) | `pc88air-<version>-linux-arm64.zip` | `./pc88air` |
+   | Linux ARM 32-bit (Raspberry Pi OS 32-bit Bookworm or later) | `pc88air-<version>-linux-armhf.zip` | `./pc88air` |
 
-   Raspberry Pi 4 or later is recommended.
+   A Raspberry Pi Zero 2 W is enough.
 
 2. If you have no BIOS ROM, choose "Start without a ROM". If you have one, choose "Choose a ROM folder" and the folder that holds `N88.ROM`. The same screen has buttons for the two download pages above.
 3. Drop a game from `games/` onto the window, for example `games/flappy88/flappy88.d88`. The screen stays black for a few seconds while it loads.
@@ -95,8 +95,8 @@ The next time, just start PC88Air: it picks up where you left off. `Ctrl+F11` op
 
 | Document | Contents |
 | --- | --- |
-| [Manual](docs/manual.md) (Japanese) | Setup, command line, keyboard, game controllers, settings, control over MCP, troubleshooting |
-| [Building](docs/building.md) (Japanese) | Building from source, tests, making the distributions |
+| [Manual](docs/manual.md) | Setup, command line, keyboard, game controllers, settings, control over MCP, troubleshooting |
+| [Building](docs/building.md) | Building from source, tests, making the distributions |
 
 ## License
 

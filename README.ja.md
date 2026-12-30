@@ -58,7 +58,7 @@ PC-8801のBIOS ROMだけは同梱できません。同梱のゲームは内蔵�
 ## PC88Airの特徴
 
 - **Rust製**。CPU、映像、音源、ディスクまで、すべてRustで書いています。SDL3は、画面、音声、キーボードとの橋渡しだけに使います。
-- **処理が軽い**。10年前のノートPCでも十分に動きます。
+- **処理が軽い**。約20年前のノートPC（2007年のMacBook Pro、Core 2 Duo）でも、Raspberry Pi Zero 2 Wでも動きます。
 - **フットプリントが小さい**。ダウンロードはゲーム込みで5MB未満、本体は実行ファイル1つ、メモリの使用は50MB未満です。
 
 ## はじめかた
@@ -67,15 +67,15 @@ PC-8801のBIOS ROMだけは同梱できません。同梱のゲームは内蔵�
 
    | 環境 | ファイル | 起動するもの |
    | --- | --- | --- |
-   | Windows x64 | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
-   | 32ビット版Windows | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
-   | macOS 12以降（Apple silicon） | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
-   | macOS 12以降（Intel） | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
-   | Linux x64（Ubuntu 22.04以降） | `pc88air-<version>-linux-x64.zip` | `./pc88air` |
-   | Linux arm64、64ビット版Raspberry Pi OS（Bookworm以降） | `pc88air-<version>-linux-arm64.zip` | `./pc88air` |
-   | 32ビット版Raspberry Pi OS（Bookworm以降） | `pc88air-<version>-linux-armhf.zip` | `./pc88air` |
+   | Windows 64bit | `pc88air-<version>-windows-x64.zip` | `pc88air.exe` |
+   | Windows 32bit | `pc88air-<version>-windows-x86.zip` | `pc88air.exe` |
+   | macOS Apple silicon（macOS 12以降） | `pc88air-<version>-macos-apple-silicon.zip` | `PC88Air.app` |
+   | macOS Intel（macOS 12以降） | `pc88air-<version>-macos-intel.zip` | `PC88Air.app` |
+   | Linux 64bit（Ubuntu 22.04以降） | `pc88air-<version>-linux-x64.zip` | `./pc88air` |
+   | Linux ARM 64bit（Ubuntu 22.04以降、Raspberry Pi OS 64bit Bookworm以降） | `pc88air-<version>-linux-arm64.zip` | `./pc88air` |
+   | Linux ARM 32bit（Raspberry Pi OS 32bit Bookworm以降） | `pc88air-<version>-linux-armhf.zip` | `./pc88air` |
 
-   Raspberry Pi 4以降を推奨します。
+   Raspberry Pi Zero 2 Wでも動きます。
 
 2. BIOS ROMがなければ「ROMなしで始める」を選びます。あれば「ROMフォルダーを選択」で、`N88.ROM` の入ったフォルダーを選びます。この画面から、上の2つの配布ページも開けます。
 3. `games/` のゲームをウィンドウにドロップします（例: `games/flappy88/flappy88.d88`）。読み込み中は数秒ほど画面が真っ黒になります。
@@ -95,8 +95,8 @@ PC-8801のBIOS ROMだけは同梱できません。同梱のゲームは内蔵�
 
 | 文書 | 内容 |
 | --- | --- |
-| [操作マニュアル](docs/manual.md) | 導入、コマンドライン、キーボード、コントローラー、設定、MCPでの操作、困ったとき |
-| [ビルド手順](docs/building.md) | ソースからのビルド、テスト、配布物の作成 |
+| [操作マニュアル](docs/manual.ja.md) | 導入、コマンドライン、キーボード、コントローラー、設定、MCPでの操作、困ったとき |
+| [ビルド手順](docs/building.ja.md) | ソースからのビルド、テスト、配布物の作成 |
 
 ## ライセンス
 

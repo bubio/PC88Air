@@ -28,7 +28,7 @@ scripts/fetch-games.sh "$stage/add/$name/games"
 (cd "$stage/add" && zip -qrX "$stage/$name.zip" "$name/games")
 archive="$stage/$name.zip"
 contents="$(zipinfo -1 "$archive")"
-for entry in pc88air MANUAL.md LICENSE THIRD-PARTY-LICENSES.txt \
+for entry in pc88air MANUAL.md MANUAL.ja.md LICENSE THIRD-PARTY-LICENSES.txt \
     licenses/SDL3-LICENSE.txt licenses/SDL3-version.txt licenses/Shinonome-LICENSE.txt; do
     grep -Fxq "$name/$entry" <<<"$contents" || fail "the archive lacks $entry"
 done

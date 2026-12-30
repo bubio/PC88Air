@@ -108,7 +108,7 @@ jobs:
           try {
             # The same list as $Pc88DistributionFiles in scripts/common-windows.ps1,
             # and the games in scripts/games.txt.
-            $required = @('pc88air.exe', 'MANUAL.md', 'LICENSE',
+            $required = @('pc88air.exe', 'MANUAL.md', 'MANUAL.ja.md', 'LICENSE',
               'THIRD-PARTY-LICENSES.txt',
               'licenses/SDL3-LICENSE.txt', 'licenses/SDL3-version.txt',
               'licenses/Shinonome-LICENSE.txt', 'games/88wars/88wars.d88',

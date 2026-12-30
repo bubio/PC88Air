@@ -86,6 +86,7 @@ function Get-Pc88Layout {
 $Pc88DistributionFiles = @(
     'pc88air.exe',
     'MANUAL.md',
+    'MANUAL.ja.md',
     'LICENSE',
     'THIRD-PARTY-LICENSES.txt',
     'licenses/SDL3-LICENSE.txt',

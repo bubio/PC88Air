@@ -1,276 +1,280 @@
-# PC88Air操作マニュアル
+# PC88Air Manual
 
-PC88AirはPC-8801シリーズのエミュレーターです。D88形式のディスクイメージからゲームを起動して遊べます。このマニュアルでは、導入、起動のしかた、画面での操作、設定の保存、MCPによる外部からの操作を説明します。
+English | [日本語](manual.ja.md)
 
-- [導入](#導入)
-- [同梱のゲーム](#同梱のゲーム)
-- [用意するもの](#用意するもの)
-- [D88のドラッグ＆ドロップ](#d88のドラッグドロップ)
-- [起動](#起動)
-- [画面での操作](#画面での操作)
-- [操作パネル](#操作パネル)
-- [キーボード](#キーボード)
-- [ディスクの保存](#ディスクの保存)
-- [設定の保存](#設定の保存)
-- [レジューム](#レジューム)
-- [複数起動](#複数起動)
-- [MCPで操作する](#mcpで操作する)
-- [困ったときは](#困ったときは)
-- [ライセンス](#ライセンス)
+PC88Air is an emulator of the PC-8801 series. It starts games from disk images in the D88 format. This manual covers installation, starting, the on-screen controls, saved settings, and control from other programs over MCP.
 
-## 導入
+- [Installation](#installation)
+- [Bundled games](#bundled-games)
+- [What you need](#what-you-need)
+- [Dropping D88 files](#dropping-d88-files)
+- [Starting](#starting)
+- [On-screen controls](#on-screen-controls)
+- [Control panel](#control-panel)
+- [Keyboard](#keyboard)
+- [Game controllers](#game-controllers)
+- [How disks are saved](#how-disks-are-saved)
+- [Saved settings](#saved-settings)
+- [Resume](#resume)
+- [Several windows](#several-windows)
+- [Control over MCP](#control-over-mcp)
+- [Troubleshooting](#troubleshooting)
+- [Not supported](#not-supported)
+- [License](#license)
 
-OSに合ったZIPを入手して展開します。画面・音声・入力にはSDL3を使います。SDL3は実行ファイルに組み込んでいるので、別途入れる必要はありません。
+## Installation
 
-初回はアプリを起動し、[ROMの設定](#romの初回設定)で、ROMフォルダーを選ぶか、ROMなしで始めます。ゲームを始めるにはD88の作業用コピーをウィンドウにドロップします。次回はアプリだけを起動すると、前回の終了時点から再開できます。
+Get the ZIP for your system and unzip it. PC88Air uses SDL3 for video, sound and input. SDL3 is built into the executable, so there is nothing else to install.
 
-### Windows（x64／x86）
+The first time, start the app and, in [ROM Setup](#rom-setup), either choose a ROM folder or start without a ROM. To start a game, drop a working copy of its D88 file onto the window. After that, starting the app alone resumes from where you quit.
 
-64ビット版のWindowsでは `windows-x64`、32ビット版のWindowsでは `windows-x86` のZIPを入手します。ZIPを展開し、`pc88air.exe` をダブルクリックします。
+### Windows (64-bit / 32-bit)
 
-### macOS（Apple silicon／Intel）
+Get the `windows-x64` ZIP for 64-bit Windows, or the `windows-x86` ZIP for 32-bit Windows. Unzip it and double-click `pc88air.exe`.
 
-macOS 12以降で動きます。
+### macOS (Apple silicon / Intel)
 
-1. Apple siliconでは `macos-apple-silicon`、Intel Macでは `macos-intel` のZIPを入手します。ZIPを展開し、`PC88Air.app` を「アプリケーション」にドラッグします。
-2. FinderでPC88Airをダブルクリックします。初回は画面の案内に従って、ROMフォルダーを選ぶか、ROMなしで始めます。
+Requires macOS 12 or later.
 
-配布版はアドホック署名で、Appleの公証は受けていません。初回起動がブロックされた場合は、入手元と安全性を確認できた場合に限り、[Appleの案内](https://support.apple.com/ja-jp/102445)に沿って「プライバシーとセキュリティ」から「このまま開く」を選択してください。ターミナルで次のコマンドを実行しても解除できます。
+1. Get the `macos-apple-silicon` ZIP for Apple silicon, or the `macos-intel` ZIP for an Intel Mac. Unzip it and drag `PC88Air.app` to Applications.
+2. Double-click PC88Air in Finder. The first time, follow the screen to choose a ROM folder or to start without a ROM.
+
+The app is ad-hoc signed and not notarized by Apple. If macOS blocks the first start, and only if you trust where you got the app, choose "Open Anyway" in Privacy & Security, as [Apple describes](https://support.apple.com/en-us/102445). You can also unblock it by running this in Terminal:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/PC88Air.app
 ```
 
-### Linux／Raspberry Pi OS
+### Linux / Raspberry Pi OS
 
-環境に合ったZIPを展開し、`pc88air` を実行します。
+Unzip the file for your system and run `pc88air`.
 
-| ZIP | 環境 |
+| ZIP | System |
 | --- | --- |
-| `linux-x64` | x64のPC。Ubuntu 22.04以降 |
-| `linux-arm64` | 64ビットのARM。Ubuntu 22.04以降、64ビット版Raspberry Pi OS（Bookworm以降） |
-| `linux-armhf` | 32ビット版Raspberry Pi OS（Bookworm以降） |
+| `linux-x64` | 64-bit x64 PC. Ubuntu 22.04 or later |
+| `linux-arm64` | 64-bit ARM. Ubuntu 22.04 or later, Raspberry Pi OS 64-bit (Bookworm or later) |
+| `linux-armhf` | 32-bit ARM. Raspberry Pi OS 32-bit (Bookworm or later) |
 
-Raspberry Pi 4以降を推奨します。
+It runs even on a Raspberry Pi Zero 2 W. It does not run on the original Raspberry Pi or Raspberry Pi Zero.
 
-「許可がない」と表示される場合は、ファイルのプロパティで実行を許可するか、`chmod +x pc88air` を実行してください。
+If you get a "permission denied" message, allow the file to run in its properties, or run `chmod +x pc88air`.
 
-## 同梱のゲーム
+## Bundled games
 
-`games/` フォルダーに、オリジナルのゲームが3本入っています。どれもROMなしで遊べます。実機のROMや互換ROMでも動きます。
+The `games/` folder holds three original games. All of them run without a ROM, and also with ROMs from a real machine or compatible ROMs.
 
-| ゲーム | 内容 | ディスクイメージ |
+| Game | Genre | Disk image |
 | --- | --- | --- |
-| 88 WARS | タワーディフェンス | `games/88wars/88wars.d88` |
-| LUMINAS | 短編RPG | `games/luminas/LUMINAS.d88` |
-| FLAPPY 88 | 1画面アクション | `games/flappy88/flappy88.d88` |
+| 88 WARS | Tower defense | `games/88wars/88wars.d88` |
+| LUMINAS | Short RPG | `games/luminas/LUMINAS.d88` |
+| FLAPPY 88 | One-screen action | `games/flappy88/flappy88.d88` |
 
-ディスクイメージをウィンドウにドロップすると始まります。3本とも既定の設定（N88 V2モード、4MHz）で動きます。読み込み中は、ROMなしなら数秒、ROMがあれば最大で10秒ほど、画面が真っ黒になります。操作は各フォルダーの `README.txt` にあります。
+Drop a disk image onto the window to start it. All three run with the default settings (N88 V2 mode, 4 MHz). While a game loads, the screen stays black for a few seconds without a ROM, or up to about 10 seconds with one. The controls are in the `README.txt` in each folder.
 
-macOSで `PC88Air.app` を「アプリケーション」に移すときは、`games/` は書類フォルダーなど好きな場所に置いてください。FLAPPY 88は記録をディスクイメージに保存するので、新しい版のPC88Airに替えるときは、これまでの `flappy88.d88` を使い続けると記録が残ります。
+When you move `PC88Air.app` to Applications on macOS, put `games/` anywhere you like, such as your Documents folder. FLAPPY 88 saves its records in the disk image, so keep using your current `flappy88.d88` when you move to a new version of PC88Air.
 
-ゲームだけを[PC88 GAMES](https://pc88-games.bubio.workers.dev)から入手することもできます。
+You can also get the games on their own at [PC88 GAMES](https://pc88-games.bubio.workers.dev).
 
-## 用意するもの
+## What you need
 
 ### ROM
 
-PC-8801本体から吸い出したROMファイルを、1つのフォルダー（以下「ROMフォルダー」）にまとめて置きます。ROMは配布物に含まれていません。同梱のゲームだけなら、ROMは要りません（[内蔵の起動ROM](#内蔵の起動rom)）。
+Put the ROM files dumped from a PC-8801 together in one folder (the "ROM folder" below). ROMs are not included in the distribution. The bundled games need no ROM (see [Built-in boot ROM](#built-in-boot-rom)).
 
-| ファイル | 必須 | 内容 |
+| File | Required | Contents |
 | --- | --- | --- |
-| `N88.ROM` | 必須 | N88-BASIC |
-| `N80.ROM` | | N-BASIC。N-BASICモードで使う |
-| `N88_0.ROM`〜`N88_3.ROM` | 実機ROMでは必須 | N88拡張ROM（`N88EXT0.ROM`〜`N88EXT3.ROM` の名前でも探す）。実機の `N88.ROM` はこれがないと画面が黒いまま止まる。PBIOSでは不要 |
-| `DISK.ROM` | | サブシステム（ディスク制御）。ない場合は互換処理でディスクを読む。サブシステムへ独自の読み込みプログラムを送るゲームは起動しない |
-| `FONT.ROM` | | 文字フォント。ない場合は同梱の代替グリフを使う |
-| `KANJI1.ROM`、`KANJI2.ROM` | | 漢字ROM第1・第2水準。ない場合は同梱の代替グリフを使う |
-| `2608_BD.WAV` など6個 | | YM2608のリズム音源サンプル（`2608_BD`、`2608_SD`、`2608_TOP`、`2608_HH`、`2608_TOM`、`2608_RIM`） |
+| `N88.ROM` | Yes | N88-BASIC |
+| `N80.ROM` | | N-BASIC, for the N-BASIC mode |
+| `N88_0.ROM` to `N88_3.ROM` | With ROMs from a real machine | N88 extension ROMs (also looked for as `N88EXT0.ROM` to `N88EXT3.ROM`). Without them, an `N88.ROM` from a real machine stops at a black screen. PBIOS does not need them |
+| `DISK.ROM` | | The disk subsystem. Without it, a built-in substitute reads the disks, and games that send their own loader to the subsystem do not start |
+| `FONT.ROM` | | Character font. Without it, the bundled substitute glyphs are used |
+| `KANJI1.ROM`, `KANJI2.ROM` | | Kanji ROMs, levels 1 and 2. Without them, the bundled substitute glyphs are used |
+| Six files such as `2608_BD.WAV` | | YM2608 rhythm samples (`2608_BD`, `2608_SD`, `2608_TOP`, `2608_HH`, `2608_TOM`, `2608_RIM`) |
 
-ファイル名は上の綴りで探します。macOSで大文字と小文字を区別するボリュームを使う場合は、綴りどおりの名前にしてください。
+Files are looked for by the names above. On a case-sensitive macOS volume, spell the names exactly like this.
 
-### ROMの初回設定
+### ROM Setup
 
-D88を指定せずに画面付きで起動して `N88.ROM` が見つからない場合は「ROMの設定」が開きます。「ROMなしで始める」を選ぶと、[内蔵の起動ROM](#内蔵の起動rom)で始まります。「ROMフォルダーを選択」で `N88.ROM` が入っているフォルダーを選ぶと、そのまま起動し、次回から選択した場所を優先します。選択をキャンセルすると案内に戻ります。OSの言語が日本語以外のときは、この画面を英語で表示します。
+If you start PC88Air with a window and without a D88 file, and `N88.ROM` is not found, the ROM Setup screen opens. "Start without a ROM" starts with the [built-in boot ROM](#built-in-boot-rom). "Choose a ROM folder" lets you pick the folder that holds `N88.ROM`; PC88Air then starts, and looks in that folder first from the next time on. If you cancel the choice, you return to the ROM Setup screen. The screen is in Japanese when the system language is Japanese, and in English otherwise.
 
-`.local` などの隠しフォルダーは、フォルダーの選択画面で次のように選べます。
+To choose a hidden folder such as `.local` in the folder dialog:
 
-- Linux（Raspberry Pi OSなど、GTKの選択画面）: `Ctrl+H` で隠しフォルダーを表示します。`Ctrl+L` でパスを入力できます。
-- macOS: `Command+Shift+.` で隠しフォルダーを表示します。`Command+Shift+G` でパスを入力できます。
+- Linux (GTK dialogs, as on Raspberry Pi OS): `Ctrl+H` shows hidden folders. `Ctrl+L` lets you type a path.
+- macOS: `Command+Shift+.` shows hidden folders. `Command+Shift+G` lets you type a path.
 
-選択画面を使わず、`pc88air -romdir ~/.local/share/roms` のように起動時に指定することもできます。起動に成功すると、次回からも同じフォルダーを使います。
+You can also skip the dialog and give the folder at start, as in `pc88air -romdir ~/.local/share/roms`. If PC88Air starts successfully, it uses the same folder from then on.
 
-[PBIOS](http://retropc.net/cisc/m88/download.html) と [PC88Behavior](https://github.com/uraraworks/PC88Behavior) のボタンは、それぞれ作者の配布ページを既定のブラウザーで開きます。入手やビルドは各ページの説明に従い、準備したROMのフォルダーを選んでください。互換ROMでは動作しないソフトがあります。PC88AirはROMを自動取得しません。
+The buttons for [PBIOS](http://retropc.net/cisc/m88/download.html) and [PC88Behavior](https://github.com/uraraworks/PC88Behavior) open the authors' pages in your default browser. Follow each page to get or build the ROM, then choose the folder you put it in. Some software does not run with compatible ROMs. PC88Air never downloads a ROM by itself.
 
-ヘッドレスMCPでは案内画面を表示しません。`--rom-dir` でROMフォルダーを指定してください。
+Headless MCP does not show this screen. Give the ROM folder with `--rom-dir`.
 
-### 内蔵の起動ROM
+### Built-in boot ROM
 
-`N88.ROM` がないときは、PC88Air自作の小さな起動ROMで始められます。できるのは、ドライブ1のディスクを起動することだけです。BASICは使えず、BIOSを使うソフトは動きません。黒い画面のまま止まる場合は、ROMを用意してください。
+Without `N88.ROM`, you can start with a small boot ROM of PC88Air's own. All it can do is start the disk in drive 1. BASIC is not available, and software that uses the BIOS does not run. If the screen stays black, you need a ROM.
 
-- 使っている間は、ステータスバーに `Built-in boot ROM` と表示します。`DISK.ROM` など、ほかのROMファイルは読み込みません。
-- D88を指定して起動すると、案内を出さずにこのROMで始まります。
-- ROMを用意するまでは、D88を指定せずに起動するたびに「ROMの設定」が開きます。「ROMなしで始める」を選ぶと、前回の続きから再開します。
-- 設定ファイルのあるフォルダーなど、[PC88Airが探す場所](#ファイルの探し方)に `N88.ROM` を置くと、次の起動かCold Resetから、そのROMを使います。ROMが変わるので、起動ROMで遊んでいたときの続きからは再開できません。
-- ヘッドレスMCPでは使いません。
+- While it is in use, the status bar shows `Built-in boot ROM`. Other ROM files, such as `DISK.ROM`, are not loaded.
+- If you give a D88 file at start, PC88Air starts with this ROM without showing ROM Setup.
+- Until you have a ROM, ROM Setup opens every time you start without a D88 file. "Start without a ROM" resumes from where you quit.
+- If you put `N88.ROM` in [a place PC88Air looks in](#where-files-are-looked-for), such as the folder of the settings file, it is used from the next start or Cold Reset. Because the ROM is then different, you cannot resume what you were playing with the built-in boot ROM.
+- Headless MCP does not use it.
 
-### ディスクイメージ
+### Disk images
 
-D88形式（`.d88`）のディスクイメージを使います。1つのファイルに複数のイメージ（ディスク）を収めたD88にも対応しています。
+PC88Air uses disk images in the D88 format (`.d88`), including D88 files that hold several images (disks).
 
-### D88のドラッグ＆ドロップ
+### Dropping D88 files
 
-**起動中のウィンドウにドロップすると、すべてのディスクの挿入に成功した時点で1回だけコールドリセットします。** RAMの内容は消えます。ゲームの途中でディスクを交換するときは、操作パネルの `Insert / Replace` または `Select Image` を使うとリセットせずに続けられます。
+**When you drop files onto a running window, PC88Air does one cold reset once every disk has been inserted.** The contents of RAM are lost. To change disks in the middle of a game, use `Insert / Replace` or `Select Image` in the control panel, which do not reset.
 
-- **Windowsで起動するとき**は、エクスプローラーからD88を1つか2つ `pc88air.exe` にドロップします。コマンドラインでファイル名を指定したときと同じ動作です。Boot Source が Auto ならドライブ1から起動します。
-- **起動中**は、ウィンドウに単一イメージのD88を1つドロップするとドライブ1に入ります。ドライブ2だけを交換するには、操作パネルでドライブ2の行にカーソルを合わせてからドロップします。この場合もコールドリセットします。
-- 異なるD88を2つ同時にドロップすると、OSから受け取った順に各ファイルの先頭イメージをドライブ1、ドライブ2に入れます。起動中は2枚目の交換に失敗しても1枚目の交換は残ります。
-- 複数イメージ入りのD88を1つドロップすると、起動時も起動中も1番目をドライブ1、2番目をドライブ2に自動で入れます。3番目以降は操作パネルの「Select Image」で選べます。
-- 途中で挿入に失敗した場合はリセットしません。`Retry` で再試行してすべて成功すると、コールドリセットします。起動元はBoot Sourceの設定に従います。
+- **To start PC88Air on Windows**, drop one or two D88 files onto `pc88air.exe` in Explorer. This does the same as giving the files on the command line. If Boot Source is Auto, it starts from drive 1.
+- **While running**, a D88 file with a single image goes into drive 1. To replace only drive 2, move the cursor to a drive 2 row in the control panel and then drop the file. This does a cold reset too.
+- If you drop two different D88 files at once, the first image of each goes into drive 1 and drive 2, in the order the system hands them over. If the second fails while PC88Air is running, the first stays replaced.
+- If you drop one D88 file with several images, the first goes into drive 1 and the second into drive 2, both at start and while running. Choose the third and later images with `Select Image` in the control panel.
+- If inserting a disk fails, there is no reset. When `Retry` succeeds for all of them, PC88Air does the cold reset. Where it starts from follows Boot Source.
 
-## 起動
+## Starting
 
-コマンドラインからも起動できます。QUASI88の起動引数の一部に対応しています。
+You can also start PC88Air from the command line. It accepts some of the QUASI88 arguments.
 
 ```text
-pc88air [オプション] [D88 [イメージ番号 ...]] [D88 [イメージ番号 ...]]
+pc88air [options] [D88 [image number ...]] [D88 [image number ...]]
 ```
 
-D88は指定した順にドライブ1、ドライブ2に入ります。
+D88 files go into drive 1 and drive 2 in the order given.
 
 ```powershell
-# Windows: ROMフォルダーを指定して、ドライブ1のD88から起動する
+# Windows: give the ROM folder and start from the D88 in drive 1
 .\pc88air.exe -romdir "$HOME\PC88\roms" "$HOME\PC88\disks\game.d88"
 ```
 
 ```sh
-# macOS（新しいウィンドウで起動）
+# macOS (opens a new window)
 open -n /Applications/PC88Air.app --args -romdir "$HOME/PC88/roms" "$HOME/PC88/disks/game.d88"
 
 # Linux
 ./pc88air -romdir "$HOME/PC88/roms" "$HOME/PC88/disks/game.d88"
 ```
 
-macOSの `open` では `--args` の後にPC88Airの引数を並べ、ファイルは絶対パスで指定します。ターミナルで相対パスや終了コードを使う場合は、`/Applications/PC88Air.app/Contents/MacOS/pc88air` を直接実行できます。
+With `open` on macOS, put the PC88Air arguments after `--args` and give files as absolute paths. To use relative paths or the exit code in Terminal, run `/Applications/PC88Air.app/Contents/MacOS/pc88air` directly.
 
-`-romdir` で指定したフォルダーは記憶されます。次回からは省略できます。
+The folder given with `-romdir` is remembered, so you can leave it out the next time.
 
 ```powershell
 .\pc88air.exe "$HOME\PC88\disks\game.d88"
 ```
 
-### オプション
+### Options
 
-| オプション | 意味 |
+| Option | Meaning |
 | --- | --- |
-| `-n` | N-BASICモード |
-| `-v1s` | N88 V1Sモード |
-| `-v1h` | N88 V1Hモード |
-| `-v2` | N88 V2モード（既定） |
-| `-4mhz` | CPUクロック4MHz（既定） |
-| `-8mhz` | CPUクロック8MHz |
-| `-extram N` | 拡張RAMの枚数（128KBずつ）。`0`（なし）、`1`（128KB、既定）、`8`（1MB） |
-| `-romboot` | ROM（BASIC）から起動する |
-| `-diskboot` | ディスクから起動する |
-| `-romdir DIR` | ROMフォルダー。起動に成功すると記憶する |
-| `-diskdir DIR` | D88をファイル名だけで指定したときに探すフォルダー |
-| `--ym2203` | 音源をYM2203（OPN）にする。既定はYM2608（OPNA） |
-| `--volume PERCENT` | 音量（0〜100）。既定は80。その回だけ有効で、保存しない |
-| `--mcp-listen` | ローカルMCP（HTTP）を有効にする |
-| `--mcp-port PORT` | ローカルMCPのポート（既定18801）。指定すると `--mcp-listen` も有効になる |
-| `--help` | 使い方を表示する |
+| `-n` | N-BASIC mode |
+| `-v1s` | N88 V1S mode |
+| `-v1h` | N88 V1H mode |
+| `-v2` | N88 V2 mode (default) |
+| `-4mhz` | 4 MHz CPU clock (default) |
+| `-8mhz` | 8 MHz CPU clock |
+| `-extram N` | Number of 128 KB extended RAM cards: `0` (none), `1` (128 KB, default) or `8` (1 MB) |
+| `-romboot` | Start from the ROM (BASIC) |
+| `-diskboot` | Start from the disk |
+| `-romdir DIR` | ROM folder. Remembered after a successful start |
+| `-diskdir DIR` | Folder to look in when a D88 is given by file name only |
+| `--ym2203` | Use the YM2203 (OPN) sound chip. The default is the YM2608 (OPNA) |
+| `--volume PERCENT` | Volume, 0 to 100. The default is 80. For this run only; not saved |
+| `--mcp-listen` | Turn on local MCP (HTTP) |
+| `--mcp-port PORT` | Port of local MCP (default 18801). Also turns on `--mcp-listen` |
+| `--help` | Show the usage |
 
-- 起動元を指定しない場合は、ドライブ1にディスクがあればディスクから、なければROMから起動します。
-- 同じ種類のオプションを複数指定した場合は、後の指定が有効です。
-- コマンドラインで指定したBASICモード・CPUクロック・起動元はその回だけ有効で、保存しません（[設定の保存](#設定の保存)）。
+- If you do not say where to start from, PC88Air starts from the disk if there is one in drive 1, and from the ROM otherwise.
+- If you give several options of the same kind, the last one counts.
+- The BASIC mode, CPU clock and boot source given on the command line are for that run only and are not saved (see [Saved settings](#saved-settings)).
 
-### イメージ番号
+### Image numbers
 
-複数のイメージを収めたD88では、ファイル名の後にイメージ番号（1始まり）を書いて、どのイメージを入れるかを選べます。
+For a D88 file with several images, write image numbers (starting at 1) after the file name to choose which ones to insert.
 
 ```powershell
-# game.d88の1番目のイメージをドライブ1、2番目をドライブ2に入れる
+# Put image 1 of game.d88 in drive 1 and image 2 in drive 2
 .\pc88air.exe -8mhz game.d88 1 game.d88 2
 ```
 
-番号を省略すると各D88の1番目を使います。複数イメージ入りのD88を1ファイルだけ指定して番号を省略すると、2番目もドライブ2に入ります。存在しない番号を指定した場合は、理由を表示して終了します。
+Without a number, the first image of each D88 is used. If you give just one D88 with several images and no number, its second image goes into drive 2. If you give a number that does not exist, PC88Air shows the reason and exits.
 
-### ファイルの探し方
+### Where files are looked for
 
-- D88: パスで指定したファイルを開きます。ファイル名だけを指定した場合は、`-diskdir` のフォルダー、作業フォルダーの順に探します。
-- ROM: 作業フォルダー、`-romdir` のフォルダーの順に探します。`-romdir` を指定しなかった場合は、記憶したフォルダー、作業フォルダーの順に探します。どちらの場合も、最後に[設定ファイル](#設定の保存)のあるフォルダーを探します。
-- YM2608のリズム6音には内蔵の自作サンプルを使います。ROMフォルダーにある `2608_*.WAV` を音ごとに優先します。
+- D88: a file given with a path is opened as it is. If you give only a file name, PC88Air looks in the `-diskdir` folder and then the working folder.
+- ROM: PC88Air looks in the working folder and then the `-romdir` folder. Without `-romdir`, it looks in the remembered folder and then the working folder. Either way, it looks last in the folder of the [settings file](#saved-settings).
+- The six YM2608 rhythm sounds use PC88Air's own built-in samples. A `2608_*.WAV` in the ROM folder replaces the built-in sample of that sound.
 
-`N88.ROM` が見つからない場合、画面付き起動では、D88の指定があれば[内蔵の起動ROM](#内蔵の起動rom)で始め、なければ[ROMの設定画面](#romの初回設定)を開きます。ヘッドレスでは探したファイル名とフォルダーを表示して終了します。
+If `N88.ROM` is not found, PC88Air with a window starts with the [built-in boot ROM](#built-in-boot-rom) if you gave a D88 file, and opens [ROM Setup](#rom-setup) if not. Headless, it shows the file name and folders it looked for and exits.
 
 ```text
 PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 ```
 
-## 画面での操作
+## On-screen controls
 
-| キー | 動作 |
+| Key | Action |
 | --- | --- |
-| `Ctrl+F11` | 操作パネルを開く・閉じる |
-| `Ctrl+P` | 一時停止・再開 |
-| `F12` | スクリーンショットをPNGで保存 |
-| `Ctrl+Shift+R` | ウォームリセット（リセットボタンと同じ） |
+| `Ctrl+F11` | Open or close the control panel |
+| `Ctrl+P` | Pause or resume |
+| `F12` | Save a screenshot as a PNG |
+| `Ctrl+Shift+R` | Warm reset (the same as the reset button) |
 
-`F12` を押すと、表示中のゲスト画面だけを640×400のPNGで保存し、ステータスバーに2秒間通知します。一時停止中や操作パネルを開いている間も撮影できます。保存先はWindowsでは `%USERPROFILE%\Pictures\PC88Air`、macOS・Linuxでは `$HOME/Pictures/PC88Air` です。ファイル名にはドライブ1のディスクファイル名（未挿入時は `PC88Air`）と日時を使い、重複時は連番を付けます。
+`F12` saves only the emulated screen, as a 640×400 PNG, and shows a message in the status bar for two seconds. It also works while paused or with the control panel open. Screenshots go to `%USERPROFILE%\Pictures\PC88Air` on Windows and `$HOME/Pictures/PC88Air` on macOS and Linux. The file name is made from the name of the disk file in drive 1 (`PC88Air` if there is none) and the date and time, with a number added if the name is taken.
 
-`F11` 単独では一時停止しません。`Ctrl+P` と `Ctrl+Shift+R` は操作パネルを閉じた状態で使います。
+`F11` alone does not pause. `Ctrl+P` and `Ctrl+Shift+R` work while the control panel is closed.
 
-画面の下のステータスバーには、次のものが表示されます。
+The status bar at the bottom shows:
 
-- ドライブ1・2のアクセスランプ。ディスクにアクセスすると点灯します。
-- ディスクの挿入と書き込み保護のアイコン。
-- CPUクロックとBASICモード。次のリセットで変わる設定がある場合は `*` が付きます。
-- 一時停止中の表示。
-- `N88.ROM` の代わりに[内蔵の起動ROM](#内蔵の起動rom)を使っているときの `Built-in boot ROM`。
-- 右端の `Ctrl+F11 Menu` ボタン。クリックすると操作パネルが開きます。
+- Access lamps for drives 1 and 2, lit while a disk is being accessed.
+- Icons for inserted disks and write protection.
+- The CPU clock and BASIC mode, with a `*` if a setting will change at the next reset.
+- Whether emulation is paused.
+- `Built-in boot ROM`, while the [built-in boot ROM](#built-in-boot-rom) is used in place of `N88.ROM`.
+- The `Ctrl+F11 Menu` button at the right end. Click it to open the control panel.
 
-ウィンドウの大きさは自由に変えられます。画面は整数倍（1倍、2倍、…）で拡大し、余った部分は黒で埋めます。操作パネルのScalingをFitにすると、縦横比を保ったままウィンドウいっぱいまで拡大します。どちらも1倍より小さくはできません。
+You can resize the window freely. The picture is enlarged by whole numbers (1×, 2×, …) and the rest is filled with black. With Scaling set to Fit in the control panel, the picture fills the window as far as its aspect ratio allows. Neither goes below 1×.
 
-## 操作パネル
+## Control panel
 
-`Ctrl+F11` か、ステータスバー右端のボタンで開きます。パネルを開いている間、ゲームへのキー入力は止まります。
+Open it with `Ctrl+F11` or the button at the right end of the status bar. While it is open, the game gets no key input.
 
-| 項目 | 動作 |
+| Item | Action |
 | --- | --- |
-| Drive 1: Insert / Replace | ドライブ1にディスクを入れる・入れ替える。ファイル選択画面が開く |
-| Drive 1: Select Image | ドライブ1のD88から、別のイメージを選んで入れ直す |
-| Drive 1: Eject | ドライブ1のディスクを取り出す |
-| Drive 2: … | ドライブ2に対する同じ操作 |
-| CPU Clock | 4MHz／8MHzを切り替える |
-| BASIC Mode | N-BASIC／N88 V1S／N88 V1H／N88 V2を切り替える |
-| Boot Source | Auto／ROM／Diskを切り替える |
-| Extended RAM | 拡張RAMをNone／128 KB／1 MBで切り替える |
-| Volume | 音量を10%ずつ変える。すぐに反映される |
-| CRT Filter | ブラウン管風の表示（走査線のすき間、残光、四隅の減光）を切り替える。すぐに反映される。既定はOff。スクリーンショットとMCPの画面には掛からない |
-| Scaling | 画面の拡大方法を切り替える。すぐに反映される。Integer（既定）は整数倍だけで拡大する。Fitはウィンドウいっぱいまで拡大し、整数倍にならないときはドットの境目をなめらかにする。FitでCRT Filterを使うと、走査線に濃淡のむらが出ることがある。スクリーンショットとMCPの画面の大きさは変わらない |
-| Auto Resume | 終了時の自動保存と次回起動時の再開を切り替える。既定はOn |
-| Hot Reset | ウォームリセット（`Ctrl+Shift+R` と同じ）。メインRAM、VRAM、ADPCMのRAMの内容は消えない |
-| Cold Reset | 電源を入れ直す。RAMは電源投入時の状態に戻り、ROMも読み直す |
+| Drive 1: Insert / Replace | Insert or replace the disk in drive 1. Opens a file dialog |
+| Drive 1: Select Image | Insert another image from the D88 in drive 1 |
+| Drive 1: Eject | Eject the disk in drive 1 |
+| Drive 2: … | The same for drive 2 |
+| CPU Clock | Switch between 4 MHz and 8 MHz |
+| BASIC Mode | Switch between N-BASIC, N88 V1S, N88 V1H and N88 V2 |
+| Boot Source | Switch between Auto, ROM and Disk |
+| Extended RAM | Switch between None, 128 KB and 1 MB |
+| Volume | Change the volume in steps of 10%. Takes effect at once |
+| CRT Filter | Turn the CRT look (gaps between scan lines, afterglow, darker corners) on or off. Takes effect at once. The default is Off. Does not apply to screenshots or the MCP screen |
+| Scaling | Choose how the picture is enlarged. Takes effect at once. Integer (default) enlarges by whole numbers only. Fit fills the window, and smooths the edges of the dots when the scale is not a whole number. The CRT Filter may show uneven scan lines with Fit. The size of screenshots and the MCP screen does not change |
+| Auto Resume | Turn saving at exit and resuming at the next start on or off. The default is On |
+| Hot Reset | Warm reset (the same as `Ctrl+Shift+R`). Main RAM, VRAM and ADPCM RAM keep their contents |
+| Cold Reset | Turn the power off and on. RAM returns to its power-on state, and the ROMs are read again |
 
-| キー | 動作 |
+| Key | Action |
 | --- | --- |
-| `↑`、`↓`、`Tab` | 項目を選ぶ。押し続けると連続して動き、端まで行くと反対の端に移る |
-| `Enter` | 選んだ項目を実行する |
-| `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Scaling、Auto Resumeの値を切り替える。Volumeでは音量を下げる・上げる |
-| `Esc` | パネルを閉じる |
+| `↑`, `↓`, `Tab` | Choose an item. Hold to keep moving; past one end, it goes to the other |
+| `Enter` | Carry out the chosen item |
+| `←`, `→` | Switch the value of CPU Clock, BASIC Mode, Boot Source, Extended RAM, CRT Filter, Scaling or Auto Resume. For Volume, turn it down or up |
+| `Esc` | Close the panel |
 
-マウスで項目をクリックしても実行できます。Volumeでは、`Enter` とクリックで音量が10%上がり、100%の次は0%に戻ります。
+You can also click an item. For Volume, `Enter` and a click raise it by 10%, and 100% goes back to 0%.
 
-- **イメージの選択**: 操作パネルから複数のイメージを収めたD88を開くと、イメージの一覧が表示されます。`↑`／`↓`（`←`／`→`）で選び、`Enter` で決定します。`Esc` で取りやめます。
-- **設定の変更**: CPU Clock、BASIC Mode、Boot Source、Extended RAMの変更は、次のリセット（Hot ResetかCold Reset）で反映されます。変更すると「現在値 -> 変更後の値 (at Reset)」と表示されます。Boot SourceがAutoのときは、リセットのたびにドライブ1のディスクの有無で起動元を選び直します。パネルで変えた値は記憶され、次回の起動でも使われます。
-- **ディスクの交換**: 交換すると、ゲームから見てドライブが0.5秒（エミュレーター内の時間）だけ空になってから新しいディスクが入ります。ディスクの入れ替えを検知するゲームのためです。交換中は同じドライブへの次の操作を受け付けません（`Drive 1 is busy.`）。
-- **ローカルMCP**: `--mcp-listen` で起動した場合は、パネルにMCPの接続先（URL）とBearerトークンが表示されます。
+- **Choosing an image**: when you open a D88 with several images from the control panel, a list of them appears. Choose with `↑`/`↓` (or `←`/`→`) and press `Enter`. `Esc` cancels.
+- **Changing settings**: changes to CPU Clock, BASIC Mode, Boot Source and Extended RAM take effect at the next reset (Hot Reset or Cold Reset). Until then the item shows "current value -> new value (at Reset)". With Boot Source on Auto, every reset chooses again where to start from, depending on whether drive 1 has a disk. Values changed in the panel are remembered and used at the next start.
+- **Changing disks**: to the game, the drive is empty for 0.5 seconds (of emulated time) before the new disk goes in. This is for games that detect a disk change. During that time the same drive accepts no other operation (`Drive 1 is busy.`).
+- **Local MCP**: if you started with `--mcp-listen`, the panel shows the MCP address (URL) and Bearer token.
 
-## キーボード
+## Keyboard
 
-PCのキーボードは、PC-8801の同じ位置・同じ名前のキーに対応します。主な特殊キーは次のとおりです。
+The keys of your keyboard act as the PC-8801 keys in the same position or with the same name. The main special keys are:
 
-| PC-8801 | Windows | Mac（JIS） | Mac（US） |
+| PC-8801 | Windows | Mac (JIS) | Mac (US) |
 | --- | --- | --- | --- |
 | GRPH | Alt | Option | Option |
 | CTRL | Ctrl | control | control |
@@ -278,20 +282,20 @@ PCのキーボードは、PC-8801の同じ位置・同じ名前のキーに対�
 | DEL | Delete | fn+delete | fn+delete |
 | INS | Insert | — | — |
 | HOME CLR | Home | fn+← | fn+← |
-| f･1〜f･10 | F1〜F10 | fn+F1〜F10 | fn+F1〜F10 |
-| テンキー | テンキー | テンキー | テンキー |
+| f･1 to f･10 | F1 to F10 | fn+F1 to F10 | fn+F1 to F10 |
+| Numeric keypad | Numeric keypad | Numeric keypad | Numeric keypad |
 | ¥ | ¥ | ¥ | `\` |
 | _ | ろ | ろ | — |
 
-- カナ、STOP、COPYなど、PCのキーボードにないキーは入力できません。
-- macOSでは、Commandとの組み合わせはゲームに送りません。Mission Controlや入力ソースの切り替えなど、macOSが使う操作はゲームに届きません。
-- 操作パネルを開いたときやウィンドウが選択されていないときは、押していたキーを離したものとして扱います。戻ったときに押したままのキーは、いったん離すまで受け付けません。
+- Keys that a PC keyboard does not have, such as KANA, STOP and COPY, cannot be typed.
+- On macOS, combinations with Command are not sent to the game. Shortcuts that macOS itself uses, such as Mission Control and switching input sources, do not reach the game.
+- When you open the control panel or the window loses focus, held keys count as released. A key still held when you return is ignored until you let go of it.
 
-## コントローラー
+## Game controllers
 
-ゲームコントローラーのボタンは、割り当てたPC-8801のキーとして押されます。ゲームからはキーボードで操作したのと同じに見えます。接続していれば起動中に抜き差ししても使えます。
+The buttons of a game controller press the PC-8801 keys assigned to them. To the game, it looks the same as the keyboard. You can connect and disconnect controllers while PC88Air is running.
 
-初めて画面付きで起動したときに、設定ファイルと同じフォルダーに `keyconfig.ini` を作ります（[設定の保存](#設定の保存)の表の `settings.ini` を `keyconfig.ini` に読み替えた場所）。割り当てはこのファイルを編集して変えます。画面からは変えられません。変更は次の起動から有効になります。
+The first time PC88Air starts with a window, it creates `keyconfig.ini` in the folder of the settings file (see the table in [Saved settings](#saved-settings), with `keyconfig.ini` in place of `settings.ini`). Edit this file to change the assignments; there is no screen for it. Changes take effect at the next start.
 
 ```ini
 up = kp8
@@ -308,35 +312,35 @@ lt =
 start =
 ```
 
-- 左辺はボタンです。`up` `down` `left` `right`（十字キー）、`a` `b` `x` `y`（下・右・左・上のボタン）、`lb` `rb`（L・Rボタン）、`lt` `rt`（L・Rトリガー）、`back` `start`、`ls` `rs`（スティックの押し込み）。PlayStationやNintendoのコントローラーでも、ボタンの位置で読みます。
-- 左スティックは十字キーと同じに動きます。
-- 右辺はPC-8801のキーです。名前はMCPの `key` ツールと同じで、`a`〜`z`、`0`〜`9`、`kp0`〜`kp9`、`f1`〜`f10`、`space`、`return`、`esc`、`shift`、`ctrl`、`grph`、`kana`、`stop` などがあります。一覧はファイルの冒頭に書いてあります。
-- `shift+z` のように `+` でつなぐと同時に押します。右辺を空にするとそのボタンには何も割り当てません。
-- 誤って押すとBASICのプログラムが止まるので、既定ではSTOPを割り当てていません。
-- 読めない行は警告を表示して無視します。ファイルを削除すると、次の起動で既定の内容を作り直します。
-- ファイルを作るのは、設定を保存する最初のウィンドウだけです（[複数起動](#複数起動)）。2つ目以降のウィンドウは、ファイルがなければ作らずに既定の割り当てで動きます。
-- 操作パネルを開いているときやウィンドウが選択されていないときは、キーボードと同じくゲームに送りません。
+- The left side is the button: `up` `down` `left` `right` (D-pad), `a` `b` `x` `y` (the bottom, right, left and top buttons), `lb` `rb` (shoulder buttons), `lt` `rt` (triggers), `back` `start`, and `ls` `rs` (stick presses). Buttons go by position on PlayStation and Nintendo controllers too.
+- The left stick works like the D-pad.
+- The right side is the PC-8801 key. The names are those of the MCP `key` tool: `a` to `z`, `0` to `9`, `kp0` to `kp9`, `f1` to `f10`, `space`, `return`, `esc`, `shift`, `ctrl`, `grph`, `kana`, `stop` and so on. The full list is at the top of the file.
+- Join keys with `+`, as in `shift+z`, to press them together. Leave the right side empty to assign nothing.
+- STOP is not assigned by default, because pressing it by mistake stops a BASIC program.
+- Lines that cannot be read are ignored with a warning. If you delete the file, the next start creates it again with the defaults.
+- Only the first window, the one that saves settings, creates the file (see [Several windows](#several-windows)). If there is no file, later windows use the defaults without creating it.
+- As with the keyboard, nothing is sent to the game while the control panel is open or the window is not focused.
 
-## ディスクの保存
+## How disks are saved
 
-ゲームがディスクに書き込んだ内容は、元のD88ファイルに保存します。変更は実行中にも約2秒ごとに書き戻し、交換・取り出し・通常終了時にも保存します。レジュームをオフにしても書き戻しは続きます。原本を残すにはコピーを使ってください。
+What a game writes to a disk is saved in the original D88 file. Changes are written back about every two seconds while running, and also when you replace or eject the disk and when you quit normally. This happens even with resume turned off. Use a copy to keep the original unchanged.
 
-- 書き込みが禁止されたD88ファイルや、D88の書き込み保護が設定されたイメージには書き込みません。
-- 保存に失敗した場合や、PC88Airの外でD88ファイルが変更されていた場合は、確認画面が表示されます。変更内容は保持したまま、交換・取り出しのときは `Retry`（再試行）か `Cancel`（取りやめ）、終了のときは `Retry`、`Cancel Exit`（終了の取り消し）、`Exit Without Saving`（保存せずに終了）から選べます。
-- 大切なディスクイメージは、あらかじめ複製してから使ってください。
-- 同じD88ファイルを、ほかのエミュレーターで同時に開かないでください。
+- PC88Air does not write to a read-only D88 file, or to an image with the D88 write-protect flag set.
+- If saving fails, or if the D88 file was changed outside PC88Air, a dialog appears. The changes are kept while you choose: `Retry` or `Cancel` when replacing or ejecting, and `Retry`, `Cancel Exit` or `Exit Without Saving` when quitting.
+- Make a copy of any disk image that matters to you before using it.
+- Do not open the same D88 file in another emulator at the same time.
 
-## 設定の保存
+## Saved settings
 
-操作パネルで変えたCPUクロック・BASICモード・起動元・拡張RAM・音量・CRT Filter・Scaling・Auto Resumeと、設定画面または `-romdir` で指定したROMフォルダーを、次のファイルに保存します。
+The CPU clock, BASIC mode, boot source, extended RAM, volume, CRT Filter, Scaling and Auto Resume set in the control panel, and the ROM folder given in ROM Setup or with `-romdir`, are saved in this file:
 
-| OS | 場所 |
+| OS | Location |
 | --- | --- |
 | Windows | `%APPDATA%\PC88Air\settings.ini` |
 | macOS | `$HOME/Library/Application Support/PC88Air/settings.ini` |
-| Linux | `$XDG_CONFIG_HOME/pc88air/settings.ini`（未設定時は `$HOME/.config/pc88air/settings.ini`） |
+| Linux | `$XDG_CONFIG_HOME/pc88air/settings.ini` (`$HOME/.config/pc88air/settings.ini` if not set) |
 
-環境変数 `PC88AIR_SETTINGS` にファイルのパスを指定すると、その場所を使います。
+To use another place, set the environment variable `PC88AIR_SETTINGS` to the path of the file.
 
 ```ini
 # PC88Air settings
@@ -350,91 +354,92 @@ basic_mode = n88-v2
 boot_source = auto
 ```
 
-| キー | 値 |
+| Key | Value |
 | --- | --- |
-| `rom_directory` | ROMフォルダーの絶対パス |
-| `volume` | 音量。`0`〜`100` |
-| `resume` | 終了時の自動保存と起動時の再開。`on`（既定）または `off` |
-| `scaling` | 画面の拡大方法。`integer`（既定）または `fit` |
-| `cpu_clock` | `4mhz`、`8mhz` |
-| `ext_ram` | `none`、`128kb`（既定）、`1mb` |
-| `basic_mode` | `n-basic`、`n88-v1s`、`n88-v1h`、`n88-v2` |
-| `boot_source` | `auto`、`rom`、`disk` |
+| `rom_directory` | Absolute path of the ROM folder |
+| `volume` | Volume, `0` to `100` |
+| `resume` | Saving at exit and resuming at start: `on` (default) or `off` |
+| `crt_filter` | CRT look: `on` or `off` (default) |
+| `scaling` | How the picture is enlarged: `integer` (default) or `fit` |
+| `cpu_clock` | `4mhz`, `8mhz` |
+| `ext_ram` | `none`, `128kb` (default), `1mb` |
+| `basic_mode` | `n-basic`, `n88-v1s`, `n88-v1h`, `n88-v2` |
+| `boot_source` | `auto`, `rom`, `disk` |
 
-- 起動時の設定は、既定値 → 保存した設定 → コマンドラインの順に上書きされます。
-- コマンドラインのオプションと、MCPの `reset`・`set_volume` で指定した値は保存しません（`-romdir` を除く）。
-- 読めない行は警告を表示して無視します。
-- ヘッドレス（`pc88air mcp`）はこのファイルを読みません。
+- At start, the saved settings override the defaults, and the command line overrides both.
+- Values given with command line options (except `-romdir`) or with the MCP tools `reset` and `set_volume` are not saved.
+- Lines that cannot be read are ignored with a warning.
+- Headless PC88Air (`pc88air mcp`) does not read this file.
 
-### レジューム
+### Resume
 
-画面付きで正常終了すると、D88への書き戻し後に設定ファイルと同じフォルダーの `resume.p88s` を更新します。次回はD88を指定せずに起動すると続きから遊べます。D88、BASICモード、CPUクロック、拡張RAM、起動元、音源チップを明示した場合は新規起動し、終了時にその状態を保存します。ヘッドレスMCPはこのファイルを使いません。
+When you quit normally with a window, PC88Air writes back the D88 files and then updates `resume.p88s` in the folder of the settings file. The next time you start without a D88 file, you continue from there. If you give a D88 file, BASIC mode, CPU clock, extended RAM, boot source or sound chip, PC88Air starts afresh and saves that state when you quit. Headless MCP does not use this file.
 
-一時停止中に終了すると、再起動時にその画面を表示して一時停止します。`Ctrl+P` で再開できます。取り出し済みで書き戻しが完了したD88は再開に必要ありません。
+If you quit while paused, the next start shows that screen, still paused. Press `Ctrl+P` to continue. D88 files that were ejected and written back are not needed to resume.
 
-ROMやD88の不一致などで復元できない場合は、元のファイルを同じフォルダーの `resume.failed.p88s` に退避して通常起動します。既にある場合は `resume.failed.1.p88s` のように連番を付けます。退避に失敗した場合だけ、その回の自動保存を見送ります。以前の状態を再度試すには、終了後に現在の `resume.p88s` を別の場所に移し、退避したファイルを `resume.p88s` に戻して元のROMとD88を用意してください。
+If the state cannot be restored, for example because the ROM or a D88 file does not match, PC88Air moves the file to `resume.failed.p88s` in the same folder and starts normally. If that name is taken, it adds a number, as in `resume.failed.1.p88s`. Only if the file cannot be moved does PC88Air skip the automatic save for that run. To try the old state again, quit, move the current `resume.p88s` somewhere else, rename the moved file back to `resume.p88s`, and have the original ROM and D88 files ready.
 
-操作パネルの `Auto Resume` を `Off` にするか、設定ファイルに `resume = off` と書くと保存と再開を両方停止できます。保存済みのファイルは残ります。操作パネルで `On` に戻すと、その回の正常終了時から保存します。保存先が使えない場合や退避に失敗した場合は `Unavailable` と表示します。
+To turn off both saving and resuming, set `Auto Resume` to `Off` in the control panel, or write `resume = off` in the settings file. A state already saved stays. If you set it back to `On`, saving starts again with the next normal exit. If the place to save to cannot be used, or the old file could not be moved, the panel shows `Unavailable`.
 
-`resume.p88s` にはROMやディスクの内容が含まれます。自分の環境でのみ使用し、共有しないでください。
+`resume.p88s` contains the contents of ROMs and disks. Keep it for your own use and do not share it.
 
-### 複数起動
+### Several windows
 
-同じ設定フォルダーを使う場合、最初に起動したウィンドウだけが設定を保存し、レジュームを使います。2つ目以降は保存済みの設定を読み込んで新規起動し、操作パネルに `Auto Resume  Off (Multiple instances)` と表示します。ROMフォルダーや音量、起動設定を変更しても、そのウィンドウだけに反映されます。D88への書き戻しとスクリーンショットは通常どおり使えます。
+When several windows use the same settings folder, only the first one saves settings and uses resume. Later ones read the saved settings, start afresh, and show `Auto Resume  Off (Multiple instances)` in the control panel. Changes to the ROM folder, volume or startup settings apply only to that window. Writing back to D88 files and screenshots work as usual.
 
-最初のウィンドウを閉じても、既に開いている他のウィンドウには保存権限を移しません。次に新しく起動したウィンドウが保存を引き継ぎます。設定フォルダーの `session.lock` は終了後も残ります。ロックはプロセス終了時に解除されるので、ファイルを削除する必要はありません。ヘッドレスMCPはこのロックを使いません。
+Closing the first window does not pass its role to windows that are already open. The next window you start takes it over. `session.lock` in the settings folder stays after you quit. The lock itself is released when the process ends, so you do not need to delete the file. Headless MCP does not use this lock.
 
-## MCPで操作する
+## Control over MCP
 
-PC88AirはMCP（Model Context Protocol）サーバーとして動き、AIエージェントなどの外部のプログラムから操作・観測できます。使い方は2通りあります。
+PC88Air works as an MCP (Model Context Protocol) server, so AI agents and other programs can control and observe it. There are two ways to use it.
 
-| 方式 | 起動 | 画面 | ゲームの時間 |
+| Kind | Start | Window | Time in the game |
 | --- | --- | --- | --- |
-| ヘッドレス（stdio） | `pc88air mcp …` | なし | `run_frames`、`step` で進めたぶんだけ進む |
-| ローカルHTTP | `pc88air --mcp-listen …` | あり | 実時間で進む |
+| Headless (stdio) | `pc88air mcp …` | No | Advances only as far as `run_frames` and `step` take it |
+| Local HTTP | `pc88air --mcp-listen …` | Yes | Runs in real time |
 
-### ツール
+### Tools
 
-| ツール | 内容 |
+| Tool | What it does |
 | --- | --- |
-| `status` | 機種設定、実行状態、ドライブの状態 |
-| `reset` | リセット（コールド／ウォーム、設定の指定も可） |
-| `pause`、`resume` | 一時停止と再開（ローカルHTTPのみ） |
-| `step` | 命令を指定した数だけ実行する |
-| `run_frames` | 指定したフレーム数だけ実行する |
-| `key` | キーを押す・離す・打つ |
-| `type_text` | 文字列をキー入力する |
-| `screenshot` | 画面をPNGで取得する |
-| `read_text` | テキスト画面の文字を読む |
-| `mount_disk`、`eject_disk` | ディスクを入れる・取り出す |
-| `disk_images` | D88に収められたイメージの一覧 |
-| `set_write_protect` | 書き込み保護を切り替える |
-| `set_volume` | 音量を0〜100で設定する（ローカルHTTPのみ） |
-| `measure_speed` | 指定したフレーム数を実行し、このパソコンでの速さを測る |
+| `status` | Machine settings, run state and drive state |
+| `reset` | Reset (cold or warm, optionally with settings) |
+| `pause`, `resume` | Pause and resume (local HTTP only) |
+| `step` | Run a given number of instructions |
+| `run_frames` | Run a given number of frames |
+| `key` | Press, release or tap a key |
+| `type_text` | Type a string |
+| `screenshot` | Get the screen as a PNG |
+| `read_text` | Read the characters on the text screen |
+| `mount_disk`, `eject_disk` | Insert and eject a disk |
+| `disk_images` | List the images in a D88 file |
+| `set_write_protect` | Turn write protection on or off |
+| `set_volume` | Set the volume, 0 to 100 (local HTTP only) |
+| `measure_speed` | Run a given number of frames and measure the speed on this computer |
 
-Bubilator88のMCPツールのうち、上記の操作に対応しています。`set_volume` と `measure_speed` はPC88Air独自のツールです。ファイルは絶対パスで指定します。
+These match the Bubilator88 MCP tools for the same operations. `set_volume` and `measure_speed` are PC88Air's own. Give files as absolute paths.
 
-### ヘッドレス（stdio）
+### Headless (stdio)
 
-macOSのMCPクライアントでは `command` に `/Applications/PC88Air.app/Contents/MacOS/pc88air` を指定します。標準入出力を直接つなぐため、`open` は使いません。Linuxでは `pc88air` の絶対パスを指定します。
+In an MCP client on macOS, set `command` to `/Applications/PC88Air.app/Contents/MacOS/pc88air`. Do not use `open`, because the client connects directly to standard input and output. On Linux, give the absolute path of `pc88air`.
 
 ```text
 pc88air mcp --rom-dir DIR [--mode MODE] [--clock 4mhz|8mhz] [--ext-ram none|128kb|1mb] [--disk PATH[:IMAGE]] [--disk2 PATH[:IMAGE]]
 ```
 
-| オプション | 意味 |
+| Option | Meaning |
 | --- | --- |
-| `--rom-dir DIR` | ROMフォルダー。ほかの場所は探さない |
-| `--mode MODE` | BASICモード（`n-basic`、`n88-v1s`、`n88-v1h`、`n88-v2`） |
-| `--clock` | CPUクロック |
-| `--ext-ram` | 拡張RAM（`none`、`128kb`、`1mb`） |
-| `--disk`、`--disk2` | ドライブ1・2のD88。`:IMAGE` でイメージ番号（0始まり）を指定する |
+| `--rom-dir DIR` | ROM folder. No other place is looked in |
+| `--mode MODE` | BASIC mode (`n-basic`, `n88-v1s`, `n88-v1h`, `n88-v2`) |
+| `--clock` | CPU clock |
+| `--ext-ram` | Extended RAM (`none`, `128kb`, `1mb`) |
+| `--disk`, `--disk2` | D88 for drive 1 and drive 2. `:IMAGE` gives the image number, starting at 0 |
 
-- ヘッドレスでは、同じROM・D88・入力から常に同じ結果が得られます。時計（RTC）の初期値も固定です。
-- ヘッドレスではD88ファイルに書き戻しません。
-- 標準出力にはMCPの応答だけを書き、ログは標準エラーに出します。
+- Headless, the same ROMs, D88 files and input always give the same result. The clock (RTC) starts from a fixed time too.
+- Headless, nothing is written back to D88 files.
+- Only MCP responses go to standard output. Logs go to standard error.
 
-MCPクライアントの設定例（Windows）:
+Example of an MCP client configuration (Windows):
 
 ```json
 {
@@ -447,57 +452,57 @@ MCPクライアントの設定例（Windows）:
 }
 ```
 
-### ローカルHTTP
+### Local HTTP
 
-`--mcp-listen` を付けて画面付きで起動すると、`http://127.0.0.1:18801/mcp` で待ち受けます。ポートは `--mcp-port` で変えられます。
+Started with a window and `--mcp-listen`, PC88Air listens at `http://127.0.0.1:18801/mcp`. Change the port with `--mcp-port`.
 
-- 接続には、起動ごとに生成されるBearerトークンが必要です。接続先とトークンは操作パネルに表示されます。
-- 同じコンピューターからの接続だけを受け付けます。ほかのコンピューターからは接続できません。
-- 既定のポート18801がほかのアプリと重なる場合は、`--mcp-port 18802` のように指定してください。
+- Connecting requires a Bearer token, which is generated at every start. The control panel shows the address and token.
+- Only connections from the same computer are accepted.
+- If another app uses the default port 18801, choose another, as in `--mcp-port 18802`.
 
-## 困ったときは
+## Troubleshooting
 
-### 起動しない
+### PC88Air does not start
 
-| 表示 | 対処 |
+| Message | What to do |
 | --- | --- |
-| `missing required ROM N88.ROM in …` | `-romdir`（ヘッドレスMCPでは `--rom-dir`）で `N88.ROM` のあるフォルダーを指定する |
-| `image N exceeds the M available images` | イメージ番号をD88に含まれる数の範囲にする |
+| `missing required ROM N88.ROM in …` | Give the folder that holds `N88.ROM` with `-romdir` (`--rom-dir` for headless MCP) |
+| `image N exceeds the M available images` | Use an image number that the D88 file has |
 
-`pc88air --sdl-smoke-test` を実行すると、SDLの映像の初期化を試し、組み込んだSDLの版を表示します。
+`pc88air --sdl-smoke-test` tries to initialize SDL video and shows the version of the built-in SDL.
 
-### ゲームが起動しない・止まる
+### A game does not start, or stops
 
-- ステータスバーに `Built-in boot ROM` と出ている場合は、[ROM](#rom)を用意してください。BIOSを使うゲームは、内蔵の起動ROMでは動きません。
-- BASICモードを変えてみてください。V1専用のゲームは `-v1s` でないと起動しないことがあります。
-- CPUクロックを変えてみてください（`-4mhz`／`-8mhz`）。
-- 実機の `N88.ROM` を使う場合は、`N88_0.ROM`〜`N88_3.ROM` も置いてください。ないと画面が黒いまま止まります。
-- `DISK.ROM` をROMフォルダーに置いてください。ないと、サブシステムへ独自の読み込みプログラムを送るゲームは起動しません。
-- 動作を確認できていないタイトルがあります。
+- If the status bar shows `Built-in boot ROM`, you need a [ROM](#rom). Games that use the BIOS do not run with the built-in boot ROM.
+- Try another BASIC mode. Some games made for V1 start only with `-v1s`.
+- Try the other CPU clock (`-4mhz` / `-8mhz`).
+- If your `N88.ROM` is from a real machine, add `N88_0.ROM` to `N88_3.ROM`. Without them the screen stays black.
+- Put `DISK.ROM` in the ROM folder. Without it, games that send their own loader to the disk subsystem do not start.
+- Some titles have not been tested.
 
-### 音が鳴らない
+### No sound
 
-- 外部の `2608_*.WAV` が読み込めない場合は、警告を表示してその音に内蔵サンプルを使います。
-- `--ym2203` を指定すると、YM2608にしかない音（リズム、ADPCM、FM 4〜6ch）は鳴りません。
-- 操作パネルのVolumeが0%になっていないか確かめてください。
+- If a `2608_*.WAV` of yours cannot be read, PC88Air shows a warning and uses the built-in sample for that sound.
+- With `--ym2203`, the sounds that only the YM2608 has (rhythm, ADPCM and FM channels 4 to 6) are silent.
+- Check that Volume in the control panel is not 0%.
 
-## 対応していないもの
+## Not supported
 
-- カセットテープ、CD-ROM、拡張インターフェース、辞書ROM（`JISYO.ROM`）
-- 任意のスロットへの手動セーブ・ロード、他のエミュレーターのステートファイルの読み込み（自動保存と再開は[レジューム](#レジューム)を参照）
-- ブレークポイントやトレースなどのデバッグ機能
+- Cassette tape, CD-ROM, expansion interfaces and the dictionary ROM (`JISYO.ROM`)
+- Saving and loading states by hand in slots, and state files of other emulators (for automatic saving and resuming, see [Resume](#resume))
+- Debugging features such as breakpoints and tracing
 
-## ライセンス
+## License
 
-以下の文書は、ZIPを展開したフォルダーにあります。
+These documents are in the unzipped folder.
 
-| 対象 | ライセンス・同梱文書 |
+| Item | License or document |
 | --- | --- |
-| PC88Air本体とアプリアイコン | MIT（`LICENSE`） |
-| Bubilator88用に自作した8×8のANKフォントとリズム音源6点 | PC88AirではMIT（`LICENSE`） |
-| 東雲フォント由来の漢字と8×16の代替グリフ | `licenses/Shinonome-LICENSE.txt` |
-| SDL3（実行ファイルに静的リンク） | `licenses/SDL3-LICENSE.txt`（版は `licenses/SDL3-version.txt`） |
-| Rustの依存クレート | `THIRD-PARTY-LICENSES.txt` |
-| 同梱のゲーム | `games/` の各フォルダーにある文書。ディスクイメージは営利目的で使えない。再配布するときは文書も一緒に渡す |
+| PC88Air and its icon | MIT (`LICENSE`) |
+| The 8×8 ANK font and six rhythm samples, originally made for Bubilator88 | MIT in PC88Air (`LICENSE`) |
+| Kanji and 8×16 substitute glyphs from the Shinonome fonts | `licenses/Shinonome-LICENSE.txt` |
+| SDL3 (statically linked into the executable) | `licenses/SDL3-LICENSE.txt` (version in `licenses/SDL3-version.txt`) |
+| Rust crates | `THIRD-PARTY-LICENSES.txt` |
+| Bundled games | The documents in each folder of `games/`. The disk images are not for commercial use. Pass the documents along when you redistribute them |
 
-ROMと実機由来のリズムサンプルは含みません。
+ROMs and rhythm samples from a real machine are not included.

@@ -112,6 +112,7 @@ try {
         Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'pc88air.exe')
         Copy-Item -LiteralPath $sdlLicense -Destination (Join-Path $stage 'licenses/SDL3-LICENSE.txt')
         Copy-Item -LiteralPath 'docs/manual.md' -Destination (Join-Path $stage 'MANUAL.md')
+        Copy-Item -LiteralPath 'docs/manual.ja.md' -Destination (Join-Path $stage 'MANUAL.ja.md')
         Copy-Item -LiteralPath 'LICENSE' -Destination $stage
         Copy-Item -LiteralPath 'crates/pc88-machine/assets/Shinonome-LICENSE.txt' -Destination (Join-Path $stage 'licenses')
         # cargo-about lists the crates linked for this target and fails on a

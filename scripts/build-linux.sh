@@ -57,7 +57,9 @@ package="$stage/$name"
 
 mkdir -p "$package/licenses"
 cp "target/$target/release/pc88air" "$package/"
-cp docs/manual.md "$package/MANUAL.md"
+# The manuals link to each other, and file names are case-sensitive here.
+sed 's/(manual\.ja\.md)/(MANUAL.ja.md)/' docs/manual.md >"$package/MANUAL.md"
+sed 's/(manual\.md)/(MANUAL.md)/' docs/manual.ja.md >"$package/MANUAL.ja.md"
 cp LICENSE "$package/LICENSE"
 cp crates/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
 cp "$sdl_license" "$package/licenses/SDL3-LICENSE.txt"
