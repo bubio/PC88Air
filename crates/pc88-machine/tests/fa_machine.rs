@@ -198,22 +198,35 @@ fn fdc_read(machine: &mut Machine<DiskMedia>, unit: u8) {
 
 #[test]
 fn disk_rom_reads_restart_non_dma_pacing_at_the_input_instruction_boundary() {
-    for main_cpu_clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+    for (main_cpu_clock, nops) in [
+        (CpuClock::Mhz4, 0),
+        (CpuClock::Mhz8, 0),
+        (CpuClock::Mhz4, 3),
+    ] {
         let profile = MachineProfile {
             main_cpu_clock,
             ..MachineProfile::default()
         };
-        let mut machine = machine(vec![0xdb, 0xfb, 0x76], false, profile);
+        let disk_rom = [&vec![0; nops][..], &[0xdb, 0xfb, 0x76]].concat();
+        let mut machine = machine(disk_rom, false, profile);
+        for _ in 0..nops {
+            machine.step_cpu(Cpu::Sub, |_| {}).unwrap();
+        }
+        let start = 8 * nops as u64;
         for byte in [0x03, 0xff, 1] {
             machine.write_sub_port(0xfb, byte);
         }
         fdc_read(&mut machine, 0);
         machine.step_cpu(Cpu::Sub, |_| {}).unwrap();
         assert_eq!(machine.sub_cpu().unwrap().registers.af >> 8, 0x11);
-        assert_eq!(machine.tick(), GuestTick::new(22));
-        machine.run_until(GuestTick::new(255), |_| {}).unwrap();
+        assert_eq!(machine.tick(), GuestTick::new(start + 22));
+        machine
+            .run_until(GuestTick::new(start + 255), |_| {})
+            .unwrap();
         assert!(!machine.sub_irq());
-        machine.run_until(GuestTick::new(256), |_| {}).unwrap();
+        machine
+            .run_until(GuestTick::new(start + 256), |_| {})
+            .unwrap();
         assert!(machine.sub_irq());
     }
 }
@@ -445,5 +458,207 @@ fn rom_and_disk_boot_inputs_match_between_whole_and_split_execution() {
                 assert_eq!(split.read_sub_memory(0x4000), 0x11);
             }
         }
+    }
+}
+
+/// A disk of three 256-byte sectors on each side of cylinders 0 to 3, each
+/// filled with its cylinder, head and record.
+fn add_two_sided_disk(media: &mut DiskMedia) -> ImageRef {
+    let mut disk = vec![0; 0x2b0];
+    for track in 0..8_u8 {
+        let start = disk.len() as u32;
+        let entry = 0x20 + 4 * usize::from(track);
+        disk[entry..entry + 4].copy_from_slice(&start.to_le_bytes());
+        for record in 1..=3 {
+            let (cylinder, head) = (track / 2, track % 2);
+            disk.extend([
+                cylinder, head, record, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+            ]);
+            disk.extend([cylinder << 4 | head << 3 | record; 256]);
+        }
+    }
+    let size = disk.len() as u32;
+    disk[0x1c..0x20].copy_from_slice(&size.to_le_bytes());
+    ImageRef {
+        container: media.add(D88Container::parse(disk).unwrap()),
+        image_index: 0,
+    }
+}
+
+fn two_sided_machine() -> Machine<DiskMedia> {
+    let mut machine = machine(vec![], false, MachineProfile::default());
+    let disk = add_two_sided_disk(machine.media_mut());
+    for drive in 1..=2 {
+        assert!(machine.media_mut().set_mount(drive, Some(disk)));
+    }
+    machine
+}
+
+/// The first byte of each sector that READ DATA returned.
+fn read_fills(machine: &mut Machine<DiskMedia>, params: [u8; 4]) -> Vec<u8> {
+    command(machine, 2, &params);
+    let expected = if params[0] == 0 { 0x81 } else { 0xc0 };
+    assert_eq!(status(machine), expected);
+    command(machine, 3, &[]);
+    let data: Vec<_> = std::iter::from_fn(|| get(machine)).take(1025).collect();
+    assert_eq!(data.len(), 256 * usize::from(params[0]));
+    let fills = data.chunks(256);
+    assert!(
+        fills
+            .clone()
+            .all(|sector| sector.iter().all(|&b| b == sector[0]))
+    );
+    fills.map(|sector| sector[0]).collect()
+}
+
+#[test]
+fn legacy_track_numbers_follow_each_drives_surface_mode() {
+    let mut machine = two_sided_machine();
+    assert_eq!(response(&mut machine, 0x18, &[]), [0]);
+    // One-sided: the track is the cylinder, on head 0.
+    assert_eq!(read_fills(&mut machine, [1, 0, 3, 2]), [0x32]);
+    // Bit 1 makes drive 2 two-sided: odd tracks are on head 1.
+    command(&mut machine, 0x17, &[2]);
+    assert_eq!(status(&mut machine), 0x80);
+    assert_eq!(response(&mut machine, 0x18, &[]), [2]);
+    assert_eq!(read_fills(&mut machine, [2, 1, 7, 2]), [0x3a, 0x3b]);
+    assert_eq!(read_fills(&mut machine, [3, 1, 6, 1]), [0x31, 0x32, 0x33]);
+    assert_eq!(read_fills(&mut machine, [1, 0, 3, 3]), [0x33]);
+    assert_eq!(read_fills(&mut machine, [0, 0, 3, 3]), []);
+}
+
+#[test]
+fn legacy_writes_cover_several_sectors_and_leave_the_others() {
+    let mut machine = two_sided_machine();
+    assert!(!machine.drive_activity(1));
+    command(&mut machine, 1, &[2, 1, 2, 2]);
+    for index in 0..512 {
+        assert!(machine.drive_busy(1) && !machine.drive_busy(0));
+        put(&mut machine, if index < 256 { 0xa5 } else { 0x5a });
+    }
+    assert!(!machine.drive_busy(1));
+    // The access lamp stays on for a moment, only for that drive.
+    assert!(machine.drive_activity(1) && !machine.drive_activity(0));
+    assert_eq!(status(&mut machine), 0x80);
+    assert_eq!(read_fills(&mut machine, [3, 1, 2, 1]), [0x21, 0xa5, 0x5a]);
+    // Sector 4 does not exist, so the command fails after sector 3.
+    command(&mut machine, 1, &[2, 0, 1, 3]);
+    for _ in 0..512 {
+        put(&mut machine, 0x77);
+    }
+    assert_eq!(status(&mut machine), 0x81);
+    assert_eq!(read_fills(&mut machine, [3, 0, 1, 1]), [0x11, 0x12, 0x77]);
+    // Drive 3 does not exist.
+    command(&mut machine, 1, &[1, 2, 0, 1]);
+    for _ in 0..256 {
+        put(&mut machine, 0x77);
+    }
+    assert_eq!(status(&mut machine), 0x81);
+}
+
+#[test]
+fn legacy_reads_and_drive_status_report_the_head_position() {
+    let mut machine = two_sided_machine();
+    assert!(!machine.drive_activity(0));
+    assert_eq!(read_fills(&mut machine, [1, 0, 2, 1]), [0x21]);
+    assert!(machine.drive_activity(0) && !machine.drive_activity(1));
+    // Bit 4 is track 0, until a command returns the heads there.
+    assert_eq!(response(&mut machine, 0x14, &[0]), [0x28]);
+    assert_eq!(response(&mut machine, 0x14, &[1]), [0x39]);
+    assert_eq!(response(&mut machine, 0x14, &[3]), [3]);
+    command(&mut machine, 0, &[]);
+    assert_eq!(status(&mut machine), 0x80);
+    assert_eq!(response(&mut machine, 0x14, &[0]), [0x38]);
+    assert_eq!(response(&mut machine, 0x23, &[2]), [0xff]);
+}
+
+#[test]
+fn legacy_memory_commands_send_sub_ram_by_range_or_length() {
+    let mut machine = two_sided_machine();
+    for (offset, value) in (0..6).zip(0x51..) {
+        machine.write_sub_memory(0x40fe + offset, value);
+    }
+    let range = response(&mut machine, 9, &[0x40, 0xfe, 0x41, 0x02]);
+    assert_eq!(range, [0x51, 0x52, 0x53, 0x54, 0x55]);
+    let length = response(&mut machine, 0x0b, &[0x40, 0xff, 0, 4]);
+    assert_eq!(length, [0x52, 0x53, 0x54, 0x55]);
+    assert_eq!(response(&mut machine, 9, &[0x41, 0, 0x40, 0]), []);
+    assert_eq!(response(&mut machine, 0x0b, &[0x40, 0, 1, 0]).len(), 256);
+    assert_eq!(response(&mut machine, 8, &[]), [0x80]);
+    assert_eq!(response(&mut machine, 0x13, &[]), [0; 8]);
+}
+
+#[test]
+fn legacy_pio_ports_read_back_their_latches() {
+    let mut machine = two_sided_machine();
+    // Port C: the peer waits for a command, and the main CPU's nibble is above.
+    assert_eq!(machine.read_main_port(0xfe), 0x02);
+    machine.write_main_port(0xfe, 0x5f);
+    assert_eq!(machine.read_main_port(0xfe), 0x52);
+    machine.write_main_port(0xfd, 0xa6);
+    assert_eq!(machine.read_main_port(0xfd), 0xa6);
+    assert_eq!(machine.read_main_port(0xfe), 0x56);
+    // A bit of the lower nibble belongs to the peer.
+    machine.write_main_port(0xff, 0x07);
+    assert_eq!(machine.read_main_port(0xfe), 0x56);
+    // The mode word clears port C.
+    machine.write_main_port(0xff, 0x91);
+    assert_eq!(machine.read_main_port(0xff), 0x91);
+    assert_eq!(machine.read_main_port(0xfe), 0x02);
+}
+
+#[test]
+fn legacy_acknowledge_lasts_until_the_data_strobe_falls() {
+    let mut machine = two_sided_machine();
+    machine.write_main_port(0xfd, 0);
+    machine.write_main_port(0xff, 0x09);
+    assert_eq!(machine.read_main_port(0xfe) & 4, 4);
+    // The other lines do not end it: ready for data, and attention.
+    machine.write_main_port(0xff, 0x0b);
+    machine.write_main_port(0xff, 0x0f);
+    assert_eq!(machine.read_main_port(0xfe) & 4, 4);
+    machine.write_main_port(0xff, 0x08);
+    assert_eq!(machine.read_main_port(0xfe) & 4, 0);
+}
+
+#[test]
+fn port_f4_makes_a_drive_step_twice_per_cylinder() {
+    // Cylinder 1 holds nothing, and its sector is on physical cylinder 2.
+    let mut disk = vec![0; 0x2b0];
+    disk[0x1c..0x20].copy_from_slice(&0x3c0_u32.to_le_bytes());
+    disk[0x30..0x34].copy_from_slice(&0x2b0_u32.to_le_bytes());
+    disk.extend([1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    disk.extend([0x99; 256]);
+    // Bits 2 and 3 are 96TPI stepping for drives 1 and 2.
+    for (control, found) in [(None, false), (Some(0x0c), false), (Some(0x08), true)] {
+        let mut machine = machine(vec![0xf3, 0x76], true, MachineProfile::default());
+        let image = ImageRef {
+            container: machine
+                .media_mut()
+                .add(D88Container::parse(disk.clone()).unwrap()),
+            image_index: 0,
+        };
+        assert!(machine.media_mut().set_mount(1, Some(image)));
+        if let Some(control) = control {
+            machine.write_sub_port(0xf4, control);
+        }
+        // Seek to cylinder 1, then sense the interrupt.
+        for byte in [0x0f, 0, 1] {
+            machine.write_sub_port(0xfb, byte);
+        }
+        machine.run_frames(4, |_| {}).unwrap();
+        machine.write_sub_port(0xfb, 8);
+        assert_eq!([0; 2].map(|_| machine.read_sub_port(0xfb)), [0x20, 1]);
+        for byte in [0x46, 0, 1, 0, 1, 1, 1, 0x1b, 0xff] {
+            machine.write_sub_port(0xfb, byte);
+        }
+        // The first byte, or the ST0 of a sector that is not there.
+        for _ in 0..40 {
+            if machine.sub_irq() {
+                break;
+            }
+            machine.run_frames(1, |_| {}).unwrap();
+        }
+        assert_eq!(machine.read_sub_port(0xfb) == 0x99, found, "{control:02X?}");
     }
 }

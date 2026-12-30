@@ -604,6 +604,64 @@ fn text_dma_holds_the_bus_at_row_start_with_a_short_final_row() {
 }
 
 #[test]
+fn text_dma_holds_the_bus_longer_with_memory_wait_and_once_per_skipped_pair() {
+    // Two rows of 80 characters and 20 attribute pairs, then two bytes.
+    for (skip_line, held_rows) in [(0, vec![0, 1, 2]), (0x80, vec![0, 2, 4])] {
+        for (row, bytes) in held_rows.into_iter().zip([120, 120, 2]) {
+            let profile = MachineProfile {
+                main_cpu_clock: CpuClock::Mhz8,
+                memory_wait: true,
+                ..MachineProfile::default()
+            };
+            let roms = RomSet {
+                n88: vec![0x76],
+                n80: vec![0x76],
+                ..RomSet::default()
+            };
+            let start = |dma: u8| {
+                let mut machine =
+                    Machine::new(profile, BasicMode::V1Soft, true, roms.clone(), EmptyMedia);
+                for (port, value) in [
+                    (0x51, 0),
+                    (0x50, 78),
+                    (0x50, 24),
+                    (0x50, 15 | skip_line),
+                    (0x50, 0x40),
+                    (0x50, 0x13),
+                    (0x64, 0),
+                    (0x64, 0xf0),
+                    (0x65, 241),
+                    (0x65, 0x80),
+                    (0x68, dma),
+                    (0x51, 0x20),
+                ] {
+                    machine.write_main_port(port, value);
+                }
+                machine
+            };
+            let frame = {
+                let mut machine = start(4);
+                machine.run_frames(1, |_| {}).unwrap();
+                machine.tick().value()
+            };
+            let edge = frame + (row * 20_591_u64).div_ceil(4);
+            // The row starts while HALT is being fetched.
+            let halted_at = |dma| {
+                let mut machine = start(dma);
+                machine
+                    .advance_devices(GuestTick::new(edge - 1), |_| {})
+                    .unwrap();
+                machine.step_cpu(Cpu::Main, |_| {}).unwrap();
+                machine.tick().value()
+            };
+            assert!(halted_at(0) < edge + 8);
+            // Four T-states a byte, one for the clock and one for the WAIT.
+            assert_eq!(halted_at(4), edge + bytes * 6, "{skip_line:02X} row {row}");
+        }
+    }
+}
+
+#[test]
 fn rewriting_port_32_unmasked_does_not_request_a_held_sound_irq_again() {
     // IM 1, A = 0, EI, HALT; the handler at 38h rewrites port 32 with SINTM
     // still clear, reopens every level at E4 and halts with the timer flag set.
@@ -1431,5 +1489,256 @@ fn a_waiting_loop_is_timed_again_when_the_display_changes_its_waits() {
             assert_eq!(fast.main_cpu().registers, stepped.main_cpu().registers);
             assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
         }
+    }
+}
+
+/// Random programs in main RAM, which the CPU may access without decoding the
+/// address, near every edge of the memory map and while ports move those edges.
+struct RandomPrograms(u32);
+
+impl RandomPrograms {
+    const CODE: u16 = 0x9000;
+    /// The interrupt vectors, all 9E9Eh.
+    const VECTORS: u16 = 0x9d00;
+    const HANDLER: u16 = 0x9e9e;
+    const ADDRESSES: [u16; 16] = [
+        0x0000, 0x5fff, 0x6000, 0x7fff, 0x8000, 0x83ff, 0x8400, 0xa000, 0xbffe, 0xbfff, 0xc000,
+        0xefff, 0xf000, 0xf020, 0xf700, 0xfffe,
+    ];
+    const PORTS: [(u8, &[u8]); 24] = [
+        (0x31, &[0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x18, 0x1c]),
+        (0x31, &[0x02, 0x0a, 0x1a]),
+        (0x32, &[0x00, 0x10, 0x20, 0x40, 0x80, 0x90]),
+        (0x34, &[0x00, 0x07, 0x70]),
+        (0x35, &[0x00, 0x80, 0x97, 0xa0]),
+        (0x40, &[0x00, 0x10, 0x20]),
+        (0x5c, &[0]),
+        (0x5e, &[0]),
+        (0x5f, &[0]),
+        (0x5f, &[0]),
+        (0x54, &[1, 2, 3]),
+        (0x53, &[0, 1]),
+        (0x70, &[0x80, 0xa0, 0xbf, 0xf0]),
+        (0x71, &[0xff, 0xfe]),
+        (0x78, &[0]),
+        (0xe2, &[0x00, 0x01, 0x10, 0x11]),
+        (0xe3, &[0, 1, 7]),
+        (0xe8, &[0x12]),
+        (0x44, &[0x24, 0x27, 0x07]),
+        (0x45, &[0x15, 0xf8]),
+        (0x68, &[0x00, 0x04]),
+        (0x51, &[0x20]),
+        (0xfd, &[0x5a]),
+        (0xfe, &[0x10, 0xf0]),
+    ];
+    const INPUTS: [u8; 12] = [
+        0x00, 0x09, 0x32, 0x40, 0x44, 0x46, 0x51, 0x5c, 0x70, 0xe9, 0xfc, 0xfe,
+    ];
+
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 16) as usize % limit
+    }
+
+    fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+        from[self.below(from.len())]
+    }
+
+    fn step(&mut self, code: &mut Vec<u8>) {
+        let [low, high] = self.pick(&Self::ADDRESSES).to_le_bytes();
+        match self.below(16) {
+            0..=4 => {
+                let (port, values) = self.pick(&Self::PORTS);
+                code.extend([0x3e, self.pick(values), 0xd3, port]);
+            }
+            5 | 6 => code.extend([0xdb, self.pick(&Self::INPUTS)]),
+            7 => code.extend([0x32, low, high]),  // LD (nn),A
+            8 => code.extend([0x3a, low, high]),  // LD A,(nn)
+            9 => code.extend([0x22, low, high]),  // LD (nn),HL
+            10 => code.extend([0x2a, low, high]), // LD HL,(nn)
+            11 => code.extend([0x21, low, high, 0x34]), // INC (HL)
+            12 => code.extend([0xc5, 0xed, 0x5f, 0xd1]), // PUSH BC / LD A,R / POP DE
+            13 => {
+                // LD DE / LD HL / LD BC / LDIR into the text or beside it
+                let to = self.pick(&[0xa000_u16, 0xf018, 0xbff8]).to_le_bytes();
+                code.extend([0x11, to[0], to[1], 0x21, 0x00, 0x90, 0x01, 0x10, 0x00]);
+                code.extend([0xed, 0xb0]);
+            }
+            14 => {
+                // LD B,n / IN A,(p) / AND m / DJNZ, or without the count
+                let port = self.pick(&[0x09, 0x40, 0x44, 0xfe]);
+                code.extend([0x06, 0x30, 0xdb, port, 0xe6, 0x20, 0x10, 0xfa]);
+            }
+            _ => {
+                // Until the retrace, with HL = A800H: IN / AND 20H / JR Z
+                let body: &[u8] = self.pick(&[
+                    &[0x3a, 0x00, 0xa0][..], // LD A,(A000H)
+                    &[0x34],                 // INC (HL)
+                    &[0x35, 0xb7],           // DEC (HL) / OR A
+                    &[0xfb],                 // EI
+                    &[0xf3, 0x00, 0xfb],     // DI / NOP / EI
+                    &[0xed, 0x5f],           // LD A,R
+                    &[0xed, 0x4f],           // LD R,A
+                    &[0x3a, 0x00, 0xf0],     // LD A,(F000H)
+                    &[0x77],                 // LD (HL),A
+                ]);
+                let back = -(body.len() as i8 + 6);
+                code.extend([0x21, 0x00, 0xa8]);
+                code.extend(body);
+                code.extend([0xdb, 0x40, 0xe6, 0x20, 0x28, back as u8]);
+            }
+        }
+    }
+
+    fn program(&mut self) -> Vec<u8> {
+        // Interrupts count in C and are held off for a while.
+        let mut code = vec![0x31, 0x00, 0xbe, 0x3e, 0x9d, 0xed, 0x47, 0xed, 0x5e, 0xfb];
+        let start = Self::CODE + code.len() as u16;
+        for _ in 0..40 {
+            self.step(&mut code);
+        }
+        let [low, high] = start.to_le_bytes();
+        code.extend([0xc3, low, high]);
+        code
+    }
+
+    fn load<M: Media>(&self, machine: &mut Machine<M>, code: &[u8]) {
+        let mut write = |address, bytes: &[u8]| {
+            for (address, &byte) in (address..).zip(bytes) {
+                machine.write_main_memory(address, byte);
+            }
+        };
+        write(Self::CODE, code);
+        write(Self::VECTORS, &[0x9e; 257]);
+        // PUSH AF / INC C / LD A,7 / OUT (E4H),A / POP AF / EI / RET
+        write(
+            Self::HANDLER,
+            &[0xf5, 0x0c, 0x3e, 0x07, 0xd3, 0xe4, 0xf1, 0xfb, 0xc9],
+        );
+        for (port, value) in [
+            (0x64, 0),
+            (0x64, 0xf0),
+            (0x65, 0x77),
+            (0x65, 0x80),
+            (0x68, 4),
+            (0x51, 0x20),
+            (0xe4, 7),
+            (0xe6, 3),
+            (0x44, 0x24),
+            (0x45, 0xf0),
+            (0x44, 0x27),
+            (0x45, 0x15),
+        ] {
+            machine.write_main_port(port, value);
+        }
+    }
+
+    fn machine<M: Media>(clock: CpuClock, basic: BasicMode, sub: &[u8], media: M) -> Machine<M> {
+        let profile = MachineProfile {
+            main_cpu_clock: clock,
+            ext_ram_cards: 1,
+            ..MachineProfile::default()
+        };
+        // Both ROMs jump to the program.
+        let [low, high] = Self::CODE.to_le_bytes();
+        let rom = vec![0xc3, low, high];
+        let roms = RomSet {
+            n88: rom.clone(),
+            n80: rom,
+            disk_rom: sub.to_vec(),
+            ..RomSet::default()
+        };
+        Machine::new(profile, basic, true, roms, media)
+    }
+}
+
+/// Sub CPU programs: none, one that polls the PIO, and one that writes to it.
+const PEERS: [&[u8]; 3] = [
+    &[],
+    &[0xdb, 0xfe, 0x0f, 0x18, 0xfb],
+    &[
+        0x3e, 0x92, 0xd3, 0xff, 0x0c, 0x41, 0x10, 0xfe, 0x79, 0x07, 0x07, 0x07, 0x07, 0xd3, 0xfe,
+        0x18, 0xf3,
+    ],
+];
+
+#[test]
+fn random_programs_in_ram_match_single_steps() {
+    let mut random = RandomPrograms(0x88);
+    let modes = [
+        (CpuClock::Mhz4, BasicMode::V2),
+        (CpuClock::Mhz8, BasicMode::V2),
+        (CpuClock::Mhz4, BasicMode::V1Soft),
+        (CpuClock::Mhz8, BasicMode::V1Hard),
+    ];
+    for round in 0..64 {
+        let (clock, basic) = modes[round % 4];
+        let sub = PEERS[round / 4 % 3];
+        let program = random.program();
+        let start = || {
+            let mut machine = RandomPrograms::machine(clock, basic, sub, EmptyMedia);
+            random.load(&mut machine, &program);
+            machine
+        };
+        let (mut fast, mut stepped) = (start(), start());
+        let (mut actual, mut expected) = (Vec::new(), Vec::new());
+        for checkpoint in [40_000, 129_500, 150_000, 280_000] {
+            while stepped.tick().value() < checkpoint {
+                stepped.step_cpu(Cpu::Main, |s| expected.push(s)).unwrap();
+            }
+            fast.run_until(stepped.tick(), |s| actual.push(s)).unwrap();
+            let context = format!("round {round} by {checkpoint}: {program:02X?}");
+            assert_eq!(
+                fast.main_cpu().registers,
+                stepped.main_cpu().registers,
+                "{context}"
+            );
+            assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
+            for region in MemoryRegion::ALL {
+                let different = (0..region.size()).find(|&offset| {
+                    fast.peek_region(region, offset) != stepped.peek_region(region, offset)
+                });
+                assert_eq!(different, None, "{region:?} {context}");
+            }
+            if let (Some(fast), Some(stepped)) = (fast.sub_cpu(), stepped.sub_cpu()) {
+                assert_eq!(fast.registers, stepped.registers, "{context}");
+            }
+            assert_eq!(fast.text_dma_bytes(), stepped.text_dma_bytes(), "{context}");
+            assert_eq!(fast.pending_main_irq(), stepped.pending_main_irq());
+            assert!(actual == expected, "{context}");
+        }
+    }
+}
+
+#[test]
+fn a_pending_disk_change_sees_the_same_steps_of_random_programs() {
+    let mut random = RandomPrograms(0xfa);
+    for round in 0..48 {
+        let clock = [CpuClock::Mhz4, CpuClock::Mhz8][round % 2];
+        let basic = [BasicMode::V2, BasicMode::V1Soft][round / 2 % 2];
+        let program = random.program();
+        let calls = |run_ahead: bool| {
+            let sub = PEERS[1 + round / 4 % 2];
+            let mut machine = RandomPrograms::machine(clock, basic, sub, IdleLog::default());
+            random.load(&mut machine, &program);
+            // No program writes to E000H. The watch keeps the CPUs from
+            // running ahead.
+            let watch = WriteWatch {
+                space: WatchSpace::Cpu,
+                start: 0xe000,
+                length: 1,
+            };
+            let watches = if run_ahead { &[][..] } else { &[watch] };
+            let hit = machine.run_frames_watched(1, watches, |_| {}).unwrap();
+            assert!(hit.is_none());
+            let mut calls = std::mem::take(&mut machine.media_mut().calls);
+            calls.dedup();
+            let ram: Vec<_> = (0..=0xffff)
+                .map(|address| machine.peek_region(MemoryRegion::Ram, address))
+                .collect();
+            (calls, ram, machine.main_cpu().registers)
+        };
+        let (ahead, stepped) = (calls(true), calls(false));
+        assert!(ahead == stepped, "round {round}: {program:02X?}");
     }
 }
