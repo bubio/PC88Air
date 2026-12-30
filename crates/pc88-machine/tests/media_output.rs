@@ -1,6 +1,8 @@
+use std::collections::HashSet;
+
 use pc88_machine::{
     BasicMode, D88Container, DiskMedia, EmptyMedia, GuestTick, ImageRef, Machine, MachineProfile,
-    Media, MediaError, Monitor, RomSet, SectorId, Track,
+    Media, MediaError, Monitor, MountStatus, RomSet, SectorId, Track,
 };
 
 fn image(fill: u8) -> Vec<u8> {
@@ -65,6 +67,176 @@ fn two_mounts_share_writes_and_protection_without_affecting_other_images() {
     );
     assert_eq!(media.generation(first), Some(2));
     assert_eq!(media.generation(second), Some(0));
+}
+
+#[test]
+fn an_empty_medium_has_no_disk_and_rejects_changes() {
+    let track = Track {
+        unit: 0,
+        cylinder: 0,
+        head: 0,
+    };
+    let mut media = EmptyMedia;
+    assert!(!media.needs_idle_notification());
+    assert!(!media.ready(0) && !media.write_protected(0));
+    assert_eq!(media.sector_count(track), 0);
+    assert!(media.sector(track, 0).is_none());
+    assert_eq!(
+        media.write_sector(track, 0, &[0; 128], false),
+        Err(MediaError::MissingSector)
+    );
+    assert_eq!(
+        media.format_track(track, &[], 0),
+        Err(MediaError::MissingSector)
+    );
+}
+
+#[test]
+fn tracks_are_found_by_cylinder_and_head() {
+    // Only tracks 4 and 5 of the image, cylinder 2, have a sector.
+    let mut bytes = image(0x12);
+    let sector = bytes[0x2b0..].to_vec();
+    let second = bytes.len() as u32;
+    bytes.extend(sector);
+    let size = bytes.len() as u32;
+    bytes[0x1c..0x20].copy_from_slice(&size.to_le_bytes());
+    bytes[0x20..0x24].fill(0);
+    bytes[0x30..0x34].copy_from_slice(&0x2b0_u32.to_le_bytes());
+    bytes[0x34..0x38].copy_from_slice(&second.to_le_bytes());
+    let mut media = DiskMedia::default();
+    let container = media.add(D88Container::parse(bytes).unwrap());
+    let image = ImageRef {
+        container,
+        image_index: 0,
+    };
+    assert!(media.set_mount(1, Some(image)));
+    for cylinder in 0..5 {
+        for head in 0..3 {
+            let track = Track {
+                unit: 0,
+                cylinder,
+                head,
+            };
+            let found = cylinder == 2 && head < 2;
+            assert_eq!(media.sector_count(track), usize::from(found));
+            assert_eq!(media.sector(track, 0).is_some(), found);
+        }
+    }
+}
+
+fn disk_machine(images: usize) -> (Machine<DiskMedia>, Vec<ImageRef>) {
+    let mut media = DiskMedia::default();
+    let images = (0..images)
+        .map(|index| ImageRef {
+            container: media.add(D88Container::parse(image(index as u8)).unwrap()),
+            image_index: 0,
+        })
+        .collect();
+    let roms = RomSet {
+        n88: vec![0xf3, 0x76],
+        disk_rom: vec![0xf3, 0x76],
+        ..RomSet::default()
+    };
+    let machine = Machine::new(MachineProfile::default(), BasicMode::V2, true, roms, media);
+    (machine, images)
+}
+
+/// Makes drive 1 busy, so that a mount waits.
+fn start_reading(machine: &mut Machine<DiskMedia>) {
+    for byte in [0x46, 0, 0, 0, 1, 0, 1, 0x1b, 0x80] {
+        machine.write_sub_port(0xfb, byte);
+    }
+    assert!(machine.drive_busy(0));
+}
+
+#[test]
+fn mounts_reject_drives_and_images_that_do_not_exist() {
+    let (mut machine, images) = disk_machine(1);
+    let missing = ImageRef {
+        image_index: 1,
+        ..images[0]
+    };
+    assert!(machine.media().contains(images[0]) && !machine.media().contains(missing));
+    for (drive, image) in [(0, images[0]), (3, images[0]), (1, missing)] {
+        assert_eq!(
+            machine.request_mount(drive, Some(image)),
+            MountStatus::Invalid
+        );
+        assert!(!machine.media_mut().set_mount(drive, Some(image)));
+    }
+    // An empty drive takes a disk at once.
+    assert_eq!(
+        machine.request_mount(2, Some(images[0])),
+        MountStatus::Committed
+    );
+    assert!(machine.media().ready(1) && !machine.media().ready(0));
+}
+
+#[test]
+fn a_waiting_mount_can_be_canceled() {
+    let (mut machine, images) = disk_machine(2);
+    assert!(machine.media_mut().set_mount(1, Some(images[0])));
+    assert!(!machine.media().needs_idle_notification());
+    start_reading(&mut machine);
+    assert!(!machine.cancel_mount(1) && !machine.mount_pending(1));
+    assert_eq!(
+        machine.request_mount(1, Some(images[1])),
+        MountStatus::Pending
+    );
+    assert!(machine.media().needs_idle_notification());
+    let pending = [0, 1, 2, 3].map(|drive| machine.mount_pending(drive));
+    assert_eq!(pending, [false, true, false, false]);
+    assert!(!machine.cancel_mount(0) && !machine.cancel_mount(2) && !machine.cancel_mount(3));
+    assert!(machine.cancel_mount(1));
+    assert!(!machine.mount_pending(1) && !machine.media().needs_idle_notification());
+    machine.read_sub_port(0xf8);
+    assert!(!machine.drive_busy(0));
+    assert_eq!(
+        machine.media().mounted(1).unwrap().container,
+        images[0].container
+    );
+    // A replacement also needs notifications until it is in the drive.
+    assert_eq!(
+        machine.request_mount(1, Some(images[1])),
+        MountStatus::Committed
+    );
+    assert!(machine.media().needs_idle_notification());
+}
+
+#[test]
+fn compacting_keeps_every_disk_in_use_and_renumbers_the_rest() {
+    let (mut machine, images) = disk_machine(7);
+    let [_, held, waiting, _, inserting, kept, _] = images[..] else {
+        unreachable!()
+    };
+    assert!(machine.media_mut().set_mount(1, Some(held)));
+    assert!(machine.media_mut().set_mount(2, Some(held)));
+    machine.request_mount(2, Some(inserting));
+    start_reading(&mut machine);
+    machine.request_mount(1, Some(waiting));
+    let disposable: HashSet<_> = images
+        .iter()
+        .map(|image| image.container)
+        .filter(|&container| container != kept.container)
+        .collect();
+    let fill = |machine: &Machine<DiskMedia>, container| {
+        machine
+            .media()
+            .container(container)
+            .and_then(|disk| disk.bytes().last().copied())
+    };
+
+    let ids = machine.media_mut().compact(&disposable);
+
+    assert_eq!(ids.len(), 4);
+    for (image, marker) in [(held, 1), (waiting, 2), (inserting, 4), (kept, 5)] {
+        assert_eq!(fill(&machine, ids[&image.container]), Some(marker));
+    }
+    let mounted = [1, 2].map(|drive| machine.media().mounted(drive).unwrap().container);
+    assert_eq!(mounted.map(|id| fill(&machine, id)), [Some(1), Some(4)]);
+    machine.read_sub_port(0xf8);
+    let next = machine.media().mounted(1).unwrap().container;
+    assert_eq!(fill(&machine, next), Some(2));
 }
 
 #[test]

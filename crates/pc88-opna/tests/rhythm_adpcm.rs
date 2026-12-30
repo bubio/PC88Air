@@ -403,3 +403,202 @@ fn an_irq_reset_while_an_x1_dram_write_is_in_progress_keeps_its_brdy() {
     opna.advance_ticks(497).unwrap();
     assert_eq!(opna.read_status(Bank::Extended) & 0x08, 0x08);
 }
+
+/// Everything but BUSY, which has its own query.
+fn flags(opna: &Opna) -> (u8, u8, bool) {
+    (
+        opna.read_status(Bank::Main) & 0x7f,
+        opna.read_status(Bank::Extended) & 0x7f,
+        opna.irq(),
+    )
+}
+
+fn machine_ratio() -> ClockRatio {
+    ClockRatio::new(4_000_000, NonZeroU64::new(7_987_248).unwrap())
+}
+
+#[test]
+fn flag_deadline_is_the_first_tick_that_ends_adpcm_playback() {
+    for delta in [0x1234_u16, 0x8000, 0xffff] {
+        for lead in [0, 1, 333] {
+            let mut opna = Opna::new(machine_ratio());
+            let [low, high] = delta.to_le_bytes();
+            // Play 2 x 32 bytes of the x8 DRAM with EOS enabled.
+            for (address, value) in [
+                (0x10, 0x00),
+                (0x01, 0xc2),
+                (0x02, 0x00),
+                (0x03, 0x00),
+                (0x04, 0x01),
+                (0x05, 0x00),
+                (0x0c, 0xff),
+                (0x0d, 0xff),
+                (0x09, low),
+                (0x0a, high),
+                (0x0b, 0xff),
+                (0x00, 0xa0),
+            ] {
+                write(&mut opna, Bank::Extended, address, value);
+            }
+            opna.advance_ticks(lead).unwrap();
+            let playing = flags(&opna);
+            let deadline = opna.ticks_until_flag_change().unwrap();
+            let context = (delta, lead, deadline);
+            assert!(deadline > 10_000, "{context:?}");
+            opna.advance_ticks(deadline - 1).unwrap();
+            assert_eq!(flags(&opna), playing, "{context:?}");
+            opna.advance_ticks(1).unwrap();
+            // PCM BUSY fell and EOS rose.
+            assert_eq!(flags(&opna).1 & 0x24, 0x04, "{context:?}");
+        }
+    }
+}
+
+#[test]
+fn adpcm_and_rhythm_advanced_by_flag_deadlines_match_single_ticks() {
+    for seed in 1..=60_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut single = Opna::new(machine_ratio());
+        let mut jumping = Opna::new(machine_ratio());
+        for opna in [&mut single, &mut jumping] {
+            for (voice, rate) in RhythmVoice::ALL.into_iter().zip([44_100, 24_000]) {
+                let ramp: Vec<_> = (0..200).map(|i| [i * 40, -i * 30]).collect();
+                opna.set_rhythm_sample(voice, NonZeroU32::new(rate).unwrap(), ramp);
+            }
+            for address in [0x11, 0x18, 0x19] {
+                write(opna, Bank::Main, address, 0xdf);
+            }
+        }
+        let mut audio = [Vec::new(), Vec::new()];
+        for step in 0..60 {
+            let bytes = [random(256) as u8, random(256) as u8];
+            let (address, value) = match random(16) {
+                0..=2 => (
+                    0x00,
+                    [0xa0, 0xb0, 0x80, 0x60, 0x20, 0x01, 0xa1][random(7) as usize],
+                ),
+                3 => (0x01, [0xc0, 0xc2, 0x42][random(3) as usize]),
+                4 => (0x02, bytes[0] & 3),
+                5 => (0x04, bytes[0] & 7),
+                6 => (0x0c, bytes[0] & 7),
+                7 => (0x0d, 0),
+                8 => (0x09, bytes[0]),
+                9 => (0x0a, bytes[0]),
+                10 => (0x0b, bytes[0]),
+                11 => (0x10, [0x00, 0x80, 0x13, 0x0c][random(4) as usize]),
+                _ => (0x08, bytes[0]),
+            };
+            let timers = [(0x24, 0xf0 | bytes[1]), (0x27, bytes[1] & 0x3f)][random(2) as usize];
+            let read = random(8) == 0;
+            for opna in [&mut single, &mut jumping] {
+                write(opna, Bank::Extended, address, value);
+                if step % 8 == 0 {
+                    write(opna, Bank::Main, timers.0, timers.1);
+                }
+                if step % 12 == 5 {
+                    write(opna, Bank::Main, 0x10, 1 + bytes[1] % 3);
+                }
+                if read {
+                    opna.select_address(Bank::Extended, 0x08);
+                    opna.read_data(Bank::Extended);
+                }
+            }
+            let mut left = 1 + random(if step % 10 == 9 { 20_000 } else { 900 });
+            while left != 0 {
+                let context = (seed, step, left);
+                let before = flags(&jumping);
+                let ticks = jumping
+                    .ticks_until_flag_change()
+                    .map_or(left, |at| at.min(left));
+                for _ in 0..ticks {
+                    assert_eq!(flags(&single), before, "{context:?}");
+                    single
+                        .advance_ticks_with_audio(1, |sample| audio[0].push(sample))
+                        .unwrap();
+                }
+                jumping
+                    .advance_ticks_with_audio(ticks, |sample| audio[1].push(sample))
+                    .unwrap();
+                assert_eq!(flags(&jumping), flags(&single), "{context:?}");
+                left -= ticks;
+            }
+        }
+        assert!(audio[0] == audio[1], "audio, seed {seed}");
+    }
+}
+
+#[test]
+fn unmasking_brdy_raises_it_while_a_byte_can_be_transferred() {
+    // Reads and writes of the RAM, and playback that waits for its first byte.
+    for control in [0x20, 0x60, 0x80] {
+        let mut opna = chip(1);
+        // BRDY starts masked, and EOS stays enabled.
+        ext(&mut opna, 0x10, 0x0b);
+        ext(&mut opna, 0, control);
+        assert_eq!(opna.read_status(Bank::Extended) & 0x0c, 0);
+        assert_eq!(ext(&mut opna, 0x10, 0x03), Some(IrqEdge::Asserted));
+        assert_eq!(opna.read_status(Bank::Extended) & 0x0c, 0x08);
+    }
+}
+
+#[test]
+fn a_start_with_the_reset_bit_does_not_play() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa1);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x20, 0);
+    assert!(render(&mut opna, 2_000).iter().all(|s| s.left == 0));
+}
+
+#[test]
+fn a_repeating_playback_has_no_flag_deadline() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xb0);
+    assert_eq!(opna.ticks_until_flag_change(), None);
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa0);
+    assert!(opna.ticks_until_flag_change().is_some());
+}
+
+#[test]
+fn the_ram_moves_to_a_new_chip() {
+    let mut previous = chip(1);
+    ram_write(&mut previous, 0, 2, &[0x12, 0x34]);
+    let mut opna = chip(1);
+    opna.preserve_adpcm_ram_from(&mut previous);
+    ext(&mut opna, 4, 1);
+    ext(&mut opna, 0, 0x20);
+    opna.select_address(Bank::Extended, 8);
+    let bytes = [(); 4].map(|()| opna.read_data(Bank::Extended));
+    assert_eq!(bytes, [0, 0, 0x12, 0x34]);
+}
+
+#[test]
+fn an_empty_advance_keeps_the_sample_captured_before_a_volume_write() {
+    let mut opna = chip(2);
+    playback(&mut opna, 0xa0);
+    assert_eq!(render(&mut opna, 667).len(), 3);
+    opna.advance_ticks(0).unwrap();
+    ext(&mut opna, 11, 0);
+    assert_eq!(stereo(&render(&mut opna, 1)), [[161, 0]]);
+}
+
+#[test]
+fn a_new_playback_keeps_the_eos_of_the_last_one() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa0);
+    while opna.read_status(Bank::Extended) & 0x20 != 0 {
+        opna.advance_ticks(1_000).unwrap();
+    }
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x04);
+    ext(&mut opna, 0, 0);
+    ext(&mut opna, 0, 0xa0);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x24);
+    ext(&mut opna, 0x10, 0x80);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x20);
+}

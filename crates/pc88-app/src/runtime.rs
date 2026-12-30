@@ -554,9 +554,9 @@ fn run_owner<S: RomStorage + MediaStorage>(
                     }
                     RuntimeRequest::CancelClose => match session.cancel_close() {
                         Ok(true) => {
+                            control.set_closing(false);
                             diagnostic = automation.restart().err();
                             listening = automation.connection().is_some();
-                            control.set_closing(false);
                             due = Instant::now();
                             save_due = due + SAVE_PERIOD;
                         }
@@ -735,3 +735,6 @@ fn publish_media_completions(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

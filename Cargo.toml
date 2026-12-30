@@ -23,7 +23,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
@@ -32,7 +32,7 @@ publish = false
 [workspace.metadata]
 # CFBundleVersion of PC88Air.app and the last part of pc88air.exe's file
 # version. Raise it by one for every release.
-build-number = 1
+build-number = 2
 
 [workspace.dependencies]
 bincode = "=2.0.1"
@@ -71,3 +71,10 @@ strip = "symbols"
 inherits = "release"
 strip = "none"
 debug = "line-tables-only"
+
+# Tests for scripts/test-mutants.sh. The timing tests of pc88-machine take
+# over 20 seconds without optimization; debug assertions stay on.
+[profile.mutants]
+inherits = "test"
+opt-level = 1
+debug = "none"

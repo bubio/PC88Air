@@ -57,6 +57,8 @@ fn f12_saves_only_the_guest_and_ignores_repeat() {
     let mut sent = false;
     let options = WindowOptions {
         hidden: true,
+        // The saved picture stays 640x400 however the window is scaled.
+        fit_scaling: true,
         frame_limit: Some(30),
         save_screenshot: Some(|frame, _| {
             pc88air::save_screenshot(frame, Some(std::path::Path::new("テスト.d88")))

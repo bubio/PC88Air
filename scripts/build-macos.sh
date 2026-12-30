@@ -68,6 +68,7 @@ iconutil -c icns "$icons" -o "$contents/Resources/AppIcon.icns"
 rm -rf "$icons"
 test -s "$contents/Resources/AppIcon.icns" || fail 'missing app icon'
 cp docs/manual.md "$package/MANUAL.md"
+cp docs/manual.ja.md "$package/MANUAL.ja.md"
 cp LICENSE "$package/LICENSE"
 cp crates/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
 # cargo-about lists the crates linked for this target and fails on a license

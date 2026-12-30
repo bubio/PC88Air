@@ -405,3 +405,57 @@ fn run_sequence_limits_how_long_it_records() {
     );
     assert_eq!(frames_run(&mut handler), 0);
 }
+
+#[test]
+fn measure_speed_runs_like_run_frames_and_reports_the_same_digests_each_time() {
+    let assets = Assets::new("speed");
+    let measure = || {
+        let mut session = assets.session();
+        let mut handler = Handler::new(&mut session, &FsStorage, slice::from_ref(&assets.0));
+        let result = call(&mut handler, "measure_speed", json!({"frames":20}));
+        assert_eq!(result["isError"], false, "{result}");
+        let report: Value = serde_json::from_str(first_text(&result)).unwrap();
+        let status: Value =
+            serde_json::from_str(first_text(&call(&mut handler, "status", json!({})))).unwrap();
+        (report, status)
+    };
+    let (report, status) = measure();
+    assert_eq!(report["frames"], 20);
+    assert_eq!(
+        (&report["first_frame"], &report["last_frame"]),
+        (&json!(0), &json!(20))
+    );
+    assert_eq!(report["t_states"], status["t_states"]);
+    let ms = |name: &str| report["frame_ms"][name].as_f64().unwrap();
+    assert!((17.0..19.0).contains(&ms("guest")), "{report}");
+    assert!(ms("median") <= ms("p99") && ms("p99") <= ms("max"));
+    assert!(report["speed_percent"].as_f64().unwrap() > 0.0);
+
+    let (again, status_again) = measure();
+    for digest in ["screen_hash", "audio_hash", "t_states"] {
+        assert_eq!(again[digest], report[digest], "{digest}");
+    }
+
+    let mut session = assets.session();
+    let mut handler = Handler::new(&mut session, &FsStorage, slice::from_ref(&assets.0));
+    call(&mut handler, "run_frames", json!({"frames":20}));
+    let plain: Value =
+        serde_json::from_str(first_text(&call(&mut handler, "status", json!({})))).unwrap();
+    assert_eq!(plain["t_states"], status_again["t_states"]);
+    assert_eq!(plain["frames_run"], status_again["frames_run"]);
+}
+
+#[test]
+fn measure_speed_refuses_watches_which_would_slow_the_run() {
+    let assets = Assets::new("speed-watch");
+    let mut session = assets.session();
+    let mut handler = Handler::new(&mut session, &FsStorage, slice::from_ref(&assets.0));
+    call(&mut handler, "watch_add", json!({"address":"9001H"}));
+    let refused = call(&mut handler, "measure_speed", json!({"frames":1}));
+    assert_eq!(refused["isError"], true);
+    assert_eq!(
+        first_text(&refused),
+        "Remove the watches first; they slow the run."
+    );
+    assert_eq!(frames_run(&mut handler), 0);
+}

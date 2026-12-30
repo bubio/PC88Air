@@ -86,3 +86,67 @@ fn disk(path: &OsStr) -> Result<InitialDisk, String> {
         write_protected: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pc88_app::ExtRamSize;
+
+    fn parsed(args: &[&str]) -> Result<Options, String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        parse(&args)
+    }
+
+    #[test]
+    fn only_digits_after_a_colon_select_an_image() {
+        for (argument, path, image_index) in [
+            ("game.d88", "game.d88", 0),
+            ("game.d88:0", "game.d88", 0),
+            ("game.d88:12", "game.d88", 12),
+            ("a:b:3", "a:b", 3),
+            // Not a drive letter, unlike the next one.
+            ("1:5", "1", 5),
+            ("C:5", "C:5", 0),
+            (r"C:\game.d88:2", r"C:\game.d88", 2),
+            (":5", ":5", 0),
+            ("game.d88:", "game.d88:", 0),
+            ("game.d88:1a", "game.d88:1a", 0),
+            ("game.d88:-1", "game.d88:-1", 0),
+        ] {
+            let options = parsed(&["--rom-dir", "roms", "--disk2", argument]).unwrap();
+            assert!(options.disks[0].is_none());
+            let disk = options.disks[1].as_ref().unwrap();
+            assert_eq!(
+                (disk.path.as_path(), disk.image_index, disk.write_protected),
+                (path.as_ref(), image_index, false),
+                "{argument}"
+            );
+        }
+        assert!(parsed(&["--rom-dir", "roms", "--disk", "ab:99999999999999999999"]).is_err());
+    }
+
+    #[test]
+    fn ext_ram_takes_its_three_names() {
+        for (name, size) in [
+            ("none", ExtRamSize::None),
+            ("128kb", ExtRamSize::Kb128),
+            ("1mb", ExtRamSize::Mb1),
+        ] {
+            let options = parsed(&["--rom-dir", "roms", "--ext-ram", name]).unwrap();
+            assert_eq!(options.config.ext_ram, size);
+        }
+        assert!(parsed(&["--rom-dir", "roms", "--ext-ram", "8"]).is_err());
+    }
+
+    #[test]
+    fn missing_and_empty_values_are_refused() {
+        for (args, error) in [
+            (&[][..], "--rom-dir is required"),
+            (&["--rom-dir"], "--rom-dir requires a value"),
+            (&["--rom-dir", ""], "--rom-dir requires a value"),
+            (&["roms"], "unknown mcp option \"roms\""),
+        ] {
+            assert_eq!(parsed(args).err().as_deref(), Some(error));
+        }
+    }
+}

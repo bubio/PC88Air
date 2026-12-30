@@ -470,6 +470,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake::{self, FakeStorage, Saved};
     use crate::storage::{FileId, MediaLoad, RhythmLoad, RomLoad, RomStorage, SourceRevision};
     use crate::{BootConfig, Launch, open_session};
     use pc88_machine::{D88Container, Media, Track};
@@ -698,5 +699,249 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn write_protected(session: &Session) -> [bool; 2] {
+        session
+            .snapshot()
+            .mounted_media
+            .map(|disk| disk.unwrap().write_protected)
+    }
+
+    #[test]
+    fn a_queued_mount_completes_once_the_drive_is_idle() {
+        let storage = FakeStorage::with_disks(&["a", "b"]);
+        let mut session = storage.open(SessionMode::Paused, [Some(fake::disk("a")), None]);
+        fake::begin_guest_write(&mut session, 0);
+        let pending = session
+            .change_mount(Drive::One, Some(fake::disk("b")), &storage)
+            .unwrap();
+        assert_eq!(pending.value, MountStatus::Pending);
+        assert!(session.service_media(&storage).is_empty());
+        // The other drive does not wait.
+        let other = session
+            .change_mount(Drive::Two, Some(fake::disk("b")), &storage)
+            .unwrap();
+        assert_eq!(other.value, MountStatus::Committed);
+        fake::finish_guest_write(&mut session, 7);
+        let completions = session.service_media(&storage);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].drive, Drive::One);
+        assert_eq!(
+            completions[0].result.as_ref().unwrap().value,
+            MountStatus::Committed
+        );
+        let media = session.snapshot().mounted_media;
+        assert_eq!(media[0].as_ref().unwrap().path, Some("b".into()));
+        // The guest's last write reached the old disk before it left the drive.
+        assert_eq!(
+            storage.files().saved,
+            [Saved {
+                path: "a".into(),
+                images: vec![(0, 1)],
+                retry: false,
+            }]
+        );
+        assert!(session.service_media(&storage).is_empty());
+        assert!(!session.cancel_media_change(Drive::One));
+        session.change_mount(Drive::One, None, &storage).unwrap();
+    }
+
+    #[test]
+    fn protection_waits_for_every_drive_that_holds_the_image() {
+        let storage = FakeStorage::with_disks(&["a", "b"]);
+        let shared = [Some(fake::disk("a")), Some(fake::disk("a"))];
+        let mut session = storage.open(SessionMode::Paused, shared);
+        fake::begin_guest_write(&mut session, 1);
+        let pending = session
+            .set_write_protect(Drive::One, true, &storage, false)
+            .unwrap();
+        assert_eq!(pending.value, MountStatus::Pending);
+        assert_eq!(write_protected(&session), [false; 2]);
+        fake::finish_guest_write(&mut session, 7);
+        assert_eq!(session.service_media(&storage).len(), 1);
+        assert_eq!(write_protected(&session), [true; 2]);
+        assert_eq!(storage.files().saved.len(), 1);
+
+        let separate = [Some(fake::disk("a")), Some(fake::disk("b"))];
+        let mut session = storage.open(SessionMode::Paused, separate);
+        fake::begin_guest_write(&mut session, 1);
+        let committed = session
+            .set_write_protect(Drive::One, true, &storage, false)
+            .unwrap();
+        assert_eq!(committed.value, MountStatus::Committed);
+        assert_eq!(write_protected(&session), [true, false]);
+    }
+
+    #[test]
+    fn protection_changes_only_the_user_part_of_the_selected_image() {
+        let storage = FakeStorage::with_disks(&["a", "b"]);
+        storage.change("b", |file| file.host_protected = true);
+        let disks = [Some(fake::disk("a")), Some(fake::disk("b"))];
+        let mut session = storage.open(SessionMode::Paused, disks);
+        assert_eq!(write_protected(&session), [false, true]);
+        let generation = session.snapshot().generation;
+        for (drive, user, protected, steps) in [
+            (Drive::Two, false, [false, true], 0),
+            (Drive::Two, true, [false, true], 1),
+            (Drive::One, true, [true, true], 2),
+            (Drive::One, true, [true, true], 2),
+            (Drive::One, false, [false, true], 3),
+            (Drive::Two, false, [false, true], 4),
+        ] {
+            session
+                .set_write_protect(drive, user, &storage, false)
+                .unwrap();
+            assert_eq!(write_protected(&session), protected, "{drive:?} {user}");
+            assert_eq!(session.snapshot().generation, generation + steps);
+        }
+        assert_eq!(session.sources.protections.len(), 2);
+        session.change_mount(Drive::One, None, &storage).unwrap();
+        // The failure releases the drive, so the second attempt says the same.
+        for _ in 0..2 {
+            assert!(matches!(
+                session.set_write_protect(Drive::One, true, &storage, false),
+                Err(LaunchError::State(SessionError::EmptyDrive(Drive::One)))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_disk_without_a_file_leaves_its_drive_only_while_unchanged() {
+        for dirty in [false, true] {
+            let storage = FakeStorage::with_disks(&[]);
+            let mut media = DiskMedia::default();
+            let container = media.add(D88Container::parse(fake::d88(&[("MEM", false)])).unwrap());
+            let image = ImageRef {
+                container,
+                image_index: 0,
+            };
+            assert!(media.set_mount(2, Some(image)));
+            let mut session = Session::new(
+                BootConfig::default(),
+                SessionMode::Paused,
+                Default::default(),
+                media,
+            );
+            if dirty {
+                fake::guest_write(&mut session, 1, 7);
+                for result in [
+                    session.flush_disks(&storage, false),
+                    session.change_mount(Drive::Two, None, &storage).map(|_| ()),
+                ] {
+                    assert!(matches!(
+                        result,
+                        Err(LaunchError::State(SessionError::UnsavedMedia(Drive::Two)))
+                    ));
+                }
+                assert!(session.snapshot().mounted_media[1].is_some());
+            } else {
+                session.flush_disks(&storage, false).unwrap();
+                session.change_mount(Drive::Two, None, &storage).unwrap();
+                assert!(session.snapshot().mounted_media[1].is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_completion_must_match_the_file_it_was_captured_from() {
+        let storage = FakeStorage::with_disks(&["a", "b"]);
+        let mut session = storage.open(SessionMode::Paused, [Some(fake::disk("a")), None]);
+        fake::guest_write(&mut session, 0, 7);
+        let other = storage.read_media(Path::new("b")).unwrap().source;
+        let entry = &mut session.sources.files[0];
+        let original = entry.source.clone();
+        let capture = |entry: &MountedSource| entry.capture_save(session.machine.media()).unwrap();
+
+        // The destination is another file.
+        let batch = capture(entry);
+        assert!(entry.complete_save(batch, other).is_err());
+        assert_eq!(entry.source, original);
+        // The backing was replaced while the save was running.
+        let batch = capture(entry);
+        entry.source.file_id.index = 50;
+        assert!(entry.complete_save(batch, original.clone()).is_err());
+        assert_eq!(entry.saved_generations, [0]);
+        entry.source = original.clone();
+        let batch = capture(entry);
+        entry.complete_save(batch, original).unwrap();
+        assert_eq!(entry.saved_generations, [1]);
+    }
+
+    #[test]
+    fn saving_writes_only_the_images_changed_since_the_last_save() {
+        let storage = FakeStorage::with_disks(&["a", "b"]);
+        storage.change("a", |file| {
+            file.bytes = fake::d88(&[("ONE", false), ("TWO", false)]);
+        });
+        let second = InitialDisk {
+            image_index: 1,
+            ..fake::disk("a")
+        };
+        let mut session = storage.open(SessionMode::Paused, [Some(second), Some(fake::disk("b"))]);
+        let saves = || std::mem::take(&mut storage.files().saved);
+        let save = |path: &str, images: &[(usize, u64)], retry| Saved {
+            path: path.into(),
+            images: images.to_vec(),
+            retry,
+        };
+        session.flush_disks(&storage, false).unwrap();
+        assert_eq!(saves(), []);
+        fake::guest_write(&mut session, 0, 7);
+        session.flush_disks(&storage, true).unwrap();
+        assert_eq!(saves(), [save("a", &[(1, 1)], true)]);
+        session.flush_disks(&storage, false).unwrap();
+        assert_eq!(saves(), []);
+        // One failure does not keep the other disk from being tried.
+        fake::guest_write(&mut session, 0, 8);
+        fake::guest_write(&mut session, 1, 9);
+        storage.files().fail_save = true;
+        let error = session.flush_disks(&storage, false).unwrap_err();
+        assert_eq!(error.to_string(), "a: cannot save");
+        let both = [save("a", &[(1, 2)], false), save("b", &[(0, 1)], false)];
+        assert_eq!(saves(), both);
+        assert!(session.change_mount(Drive::One, None, &storage).is_err());
+        saves();
+        storage.files().fail_save = false;
+        session.retry_mount(Drive::One, None, &storage).unwrap();
+        assert_eq!(saves(), [save("a", &[(1, 2)], true)]);
+        session.close_media(&storage, false).unwrap();
+        assert_eq!(saves(), [save("b", &[(0, 1)], false)]);
+    }
+
+    #[test]
+    fn headless_sessions_never_write_to_the_host() {
+        let storage = FakeStorage::with_disks(&["a"]);
+        let mut session = storage.open(SessionMode::Headless, [Some(fake::disk("a")), None]);
+        fake::guest_write(&mut session, 0, 7);
+        session.flush_disks(&storage, false).unwrap();
+        session.change_mount(Drive::One, None, &storage).unwrap();
+        session.close_media(&storage, false).unwrap();
+        assert_eq!(storage.files().saved, []);
+        assert_eq!(session.snapshot().mode, SessionMode::Closing);
+        assert!(session.cancel_close().unwrap());
+        assert_eq!(session.snapshot().mode, SessionMode::Headless);
+        assert!(!session.cancel_close().unwrap());
+    }
+
+    #[test]
+    fn a_failed_load_and_an_early_shutdown_leave_the_drive_free() {
+        let storage = FakeStorage::with_disks(&["a"]);
+        let mut session = storage.open(SessionMode::Paused, [Some(fake::disk("a")), None]);
+        let before = session.snapshot();
+        assert!(matches!(
+            session.change_mount(Drive::One, Some(fake::disk("none")), &storage),
+            Err(LaunchError::Storage(StorageError::Invalid { .. }))
+        ));
+        assert!(matches!(
+            session.change_mount_until(Drive::One, None, &storage, false, &|| true),
+            Err(LaunchError::MediaCanceled { save: None })
+        ));
+        assert_eq!(session.snapshot(), before);
+        // Mounting the disk that is there already changes nothing.
+        session
+            .change_mount(Drive::One, Some(fake::disk("a")), &storage)
+            .unwrap();
+        assert_eq!(session.snapshot(), before);
     }
 }

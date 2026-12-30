@@ -1,10 +1,16 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pc88_app::{Key, Runtime, RuntimeRequest};
 use sdl3::gamepad::{Axis, Button};
 use sdl3::keyboard::{Mod, Scancode};
 
 use crate::gamepad::{GamepadInput, KeyConfig};
+
+/// Set while a menu has the keyboard. The native hook takes no Rust state.
+#[cfg(windows)]
+static CURSOR_KEYS_REPEAT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct WindowKeys;
 
@@ -26,10 +32,17 @@ impl WindowKeys {
         }
         Self
     }
+
+    /// Lets held cursor keys repeat, for as long as a menu has the keyboard.
+    pub(crate) fn repeat_cursor_keys(_enabled: bool) {
+        #[cfg(windows)]
+        CURSOR_KEYS_REPEAT.store(_enabled, Ordering::Relaxed);
+    }
 }
 
 impl Drop for WindowKeys {
     fn drop(&mut self) {
+        Self::repeat_cursor_keys(false);
         #[cfg(windows)]
         // Remove the main-thread hook before releasing the window.
         unsafe {
@@ -43,14 +56,23 @@ unsafe extern "C" fn filter_native_repeat(
     hwnd: *mut std::ffi::c_void,
     message: *mut sdl3::sys::system::MSG,
 ) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DOWN, VK_LEFT, VK_RIGHT, VK_TAB, VK_UP,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN, WM_SYSKEYDOWN};
 
     // SDL's opaque MSG is a Win32 MSG valid during the callback.
     let message = unsafe { &*message.cast::<MSG>() };
-    // SDL can reset its key state when a native dialog takes focus.
-    !(message.hwnd == hwnd
+    let repeat = message.hwnd == hwnd
         && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-        && message.lParam & (1 << 30) != 0)
+        && message.lParam & (1 << 30) != 0;
+    // SDL can reset its key state when a native dialog takes focus, and would
+    // then report a repeat as a fresh press. Only cursor keys may risk that.
+    !repeat
+        || (CURSOR_KEYS_REPEAT.load(Ordering::Relaxed)
+            && [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_TAB]
+                .iter()
+                .any(|&key| message.wParam == usize::from(key)))
 }
 
 /// Host keys and controller buttons published to the guest matrix.
@@ -338,6 +360,32 @@ mod tests {
 
     fn keyboard() -> KeyboardInput {
         KeyboardInput::default()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_repeats_reach_sdl_only_for_cursor_keys_in_a_menu() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_KEYDOWN};
+
+        let passes = |key: u16, repeat: bool| {
+            let mut message = MSG {
+                message: WM_KEYDOWN,
+                wParam: usize::from(key),
+                lParam: isize::from(repeat) << 30,
+                ..Default::default()
+            };
+            // The hook only reads the message, which outlives the call.
+            unsafe { filter_native_repeat(std::ptr::null_mut(), (&raw mut message).cast()) }
+        };
+
+        assert!(passes(VK_DOWN, false));
+        assert!(!passes(VK_DOWN, true));
+        WindowKeys::repeat_cursor_keys(true);
+        assert!(passes(VK_DOWN, true));
+        assert!(!passes(VK_RETURN, true));
+        WindowKeys::repeat_cursor_keys(false);
+        assert!(!passes(VK_DOWN, true));
     }
 
     #[test]

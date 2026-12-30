@@ -34,23 +34,19 @@ permissions:
 jobs:
   # The same scripts as a local build: test-macos.sh, build-macos.sh and
   # package-macos.sh. Each architecture builds natively on its own runner
-  # (both macOS 26 with the same default Xcode) and ships on its own.
-  macos:
-    name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: apple-silicon
-            runner: macos-26
-          - arch: intel
-            runner: macos-26-intel
-    defaults:
+  # (both macOS 26 with the same default Xcode) and ships on its own. They are
+  # separate jobs, not a matrix, so that a release asset only waits for its own
+  # architecture: a job needing a matrix waits for all of it.
+  macos-intel:
+    name: macOS intel
+    runs-on: macos-26-intel
+    env:
+      MACOS_ARCH: intel
+    defaults: &macos_defaults
       run:
         shell: bash
-    steps:
-      - uses: actions/checkout@v4
+    steps: &macos_steps
+      - uses: actions/checkout@v7
       # Keeps the dependencies, including the SDL that sdl3-sys builds with
       # CMake, between runs. The key covers Cargo.lock, the toolchain and
       # .cargo/config.toml.
@@ -61,7 +57,7 @@ jobs:
       # There is none for Intel Macs, so that job builds it once and caches it.
       # Its version must match cargo_about_version in build-macos.sh.
       - name: Fetch and verify cargo-about
-        if: matrix.arch == 'apple-silicon'
+        if: env.MACOS_ARCH == 'apple-silicon'
         run: |
           set -euo pipefail
           name=cargo-about-0.9.3-aarch64-apple-darwin
@@ -72,32 +68,45 @@ jobs:
           tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
       - name: Restore cargo-about
-        if: matrix.arch == 'intel'
+        if: env.MACOS_ARCH == 'intel'
         id: about-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/cargo-about
           key: cargo-about-0.9.3-x86_64-apple-darwin-${{ hashFiles('rust-toolchain.toml') }}
       - name: Build cargo-about
-        if: matrix.arch == 'intel' && steps.about-cache.outputs.cache-hit != 'true'
+        if: env.MACOS_ARCH == 'intel' && steps.about-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-about --version 0.9.3 --locked --features cli --root "$RUNNER_TEMP/cargo-about"
       - name: Put cargo-about on PATH
-        if: matrix.arch == 'intel'
+        if: env.MACOS_ARCH == 'intel'
         run: echo "$RUNNER_TEMP/cargo-about/bin" >> "$GITHUB_PATH"
       - name: Build
         run: scripts/build-macos.sh
       - name: Package
         run: scripts/package-macos.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
-          name: pc88air-macos-${{ matrix.arch }}
-          path: dist/pc88air-*-macos-${{ matrix.arch }}.zip
+          name: pc88air-macos-${{ env.MACOS_ARCH }}
+          path: dist/pc88air-*-macos-${{ env.MACOS_ARCH }}.zip
           if-no-files-found: error
+
+  # Apple silicon runners are scarce and development happens on such a Mac, so
+  # this job only runs for main, releases and manual runs.
+  macos-apple-silicon:
+    name: macOS apple-silicon
+    if: >-
+      github.ref == 'refs/heads/main' || github.base_ref == 'main' ||
+      github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-26
+    env:
+      MACOS_ARCH: apple-silicon
+    defaults: *macos_defaults
+    steps: *macos_steps
 
   publish-apple-silicon:
     name: Publish the macOS Apple silicon release asset
     if: github.event_name == 'release'
-    needs: macos
+    needs: macos-apple-silicon
     permissions:
       contents: write
     uses: ./.github/workflows/publish-release-assets.yml
@@ -107,7 +116,7 @@ jobs:
   publish-intel:
     name: Publish the macOS Intel release asset
     if: github.event_name == 'release'
-    needs: macos
+    needs: macos-intel
     permissions:
       contents: write
     uses: ./.github/workflows/publish-release-assets.yml

@@ -113,7 +113,6 @@ fn seeking_unconnected_units_reports_abnormal_seek_end_and_not_ready() {
         let unit = command_bytes[1];
         command(&mut fdc, &mut disk, command_bytes);
         assert!(fdc.irq());
-        fdc.acknowledge_irq();
         command(&mut fdc, &mut disk, &[8]);
         assert_eq!(fdc.read_data(&disk), 0x68 | unit);
         assert_eq!(fdc.read_data(&disk), 0);
@@ -155,8 +154,6 @@ fn terminal_count_preserves_the_next_sectors_pending_byte_irq() {
     command(&mut fdc, &mut disk, &[0x03, 0xff, 1]);
     command(&mut fdc, &mut disk, &[0x46, 0, 7, 3, 9, 0, 10, 0, 1]);
     assert!(fdc.irq());
-    fdc.acknowledge_irq();
-    assert!(!fdc.irq());
     assert_eq!(fdc.read_data(&disk), 0xa5);
     assert_eq!(fdc.status() & 0xf0, 0xf0);
     assert!(fdc.irq());
@@ -164,8 +161,6 @@ fn terminal_count_preserves_the_next_sectors_pending_byte_irq() {
     fdc.terminal_count();
     assert_eq!(fdc.status() & 0xf0, 0xd0);
     assert!(fdc.irq());
-    fdc.acknowledge_irq();
-    assert!(!fdc.irq());
     assert_eq!(result(&mut fdc, &mut disk), [0, 0, 0, 7, 3, 10, 0]);
 }
 
@@ -242,6 +237,31 @@ fn read_id_waits_for_a_header_and_returns_the_recorded_not_physical_chrn() {
 }
 
 #[test]
+fn a_drive_is_busy_once_a_disk_command_names_its_unit() {
+    for unit in [0, 1] {
+        let mut fdc = Fdc::default();
+        let mut disk = Disk::default();
+        command(&mut fdc, &mut disk, &[0x46]);
+        assert_eq!([0, 1].map(|unit| fdc.drive_busy(unit)), [false; 2]);
+        // Bit 2 is the head, not part of the unit.
+        command(&mut fdc, &mut disk, &[4 | unit]);
+        assert_eq!(
+            [0, 1].map(|other| fdc.drive_busy(other)),
+            [unit == 0, unit == 1]
+        );
+    }
+}
+
+#[test]
+fn a_command_without_a_unit_leaves_both_drives_idle() {
+    let mut fdc = Fdc::default();
+    let mut disk = Disk::default();
+    // Specify: the second byte holds the step rate and the head unload time.
+    command(&mut fdc, &mut disk, &[0x03, 0]);
+    assert_eq!([0, 1].map(|unit| fdc.drive_busy(unit)), [false; 2]);
+}
+
+#[test]
 fn seek_completes_without_bus_traffic_and_sense_omits_the_head_bit() {
     let mut fdc = Fdc::default();
     let mut disk = Disk::default();
@@ -257,6 +277,26 @@ fn seek_completes_without_bus_traffic_and_sense_omits_the_head_bit() {
     assert_eq!(fdc.read_data(&disk), 2);
     assert!(!fdc.irq());
     assert_eq!(fdc.status(), 0x80);
+}
+
+/// The data sheet's SRT steps of 1 ms are for an 8 MHz clock. A 2D drive runs
+/// the controller at 4 MHz, which doubles them.
+#[test]
+fn a_step_takes_two_milliseconds_per_srt_unit_and_six_with_the_disk_rom_setting() {
+    const MILLISECOND: u64 = REVOLUTION_CYCLES / 200;
+    let settings = (0..16).map(|srt| (Some(srt << 4 | 0x0a), u64::from(16 - srt) * 2));
+    // DISK.ROM asks for SRT = Dh; the power-on setting is the fastest one.
+    let named = [(Some(0xdf), 6), (None, 2)];
+    for (specify, milliseconds) in settings.chain(named) {
+        let mut fdc = Fdc::default();
+        let mut disk = Disk::default();
+        if let Some(value) = specify {
+            command(&mut fdc, &mut disk, &[0x03, value, 0x03]);
+        }
+        command(&mut fdc, &mut disk, &[0x0f, 0, 3]);
+        let expected = milliseconds * MILLISECOND * 3;
+        assert_eq!(fdc.cycles_until_event(), Some(expected), "{specify:02x?}");
+    }
 }
 
 #[test]
@@ -370,8 +410,6 @@ fn read_result_grace_allows_tc_but_eot_without_tc_reports_end_of_cylinder() {
     command(&mut fdc, &mut disk, &read);
     assert_eq!(fdc.read_data(&disk), 0xa5);
     fdc.advance(800);
-    fdc.acknowledge_irq();
-    assert!(!fdc.irq());
     fdc.terminal_count();
     assert!(fdc.irq());
     assert_eq!(result(&mut fdc, &mut disk), [0, 0, 0, 8, 3, 1, 0]);
@@ -521,14 +559,16 @@ fn a_seek_ending_during_a_transfer_raises_irq_only_after_execution() {
     };
     command(&mut fdc, &mut disk, &[0x0f, 1, 4]);
     command(&mut fdc, &mut disk, &[0x46, 0, 7, 3, 9, 0, 9, 0, 2]);
-    // Take the first byte's IRQ so that only the seek end could raise it.
-    fdc.acknowledge_irq();
+    // End the seek just before the second byte, so that only it could raise
+    // the line.
     let seek_end = fdc.cycles_until_event().unwrap();
-    fdc.advance(seek_end);
-    assert!(!fdc.irq(), "seek end leaked into the transfer");
-
-    fdc.acknowledge_irq();
+    fdc.advance(seek_end - 1);
     assert_eq!(fdc.read_data(&disk), 0xa5);
+    fdc.advance(1);
+    assert!(!fdc.irq(), "seek end leaked into the transfer");
+    fdc.advance(BYTE_CYCLES);
+    assert!(fdc.irq());
+
     fdc.terminal_count();
     assert_eq!(result(&mut fdc, &mut disk), [0, 0, 0, 8, 3, 1, 0]);
     assert!(fdc.irq(), "the deferred seek end was lost");
@@ -538,11 +578,14 @@ fn a_seek_ending_during_a_transfer_raises_irq_only_after_execution() {
     assert!(!fdc.irq());
 }
 
+// As in Bubilator88Core, moving a data byte drops the line whatever raised it,
+// or a seek end that the program never sensed would wake every HALT between
+// the bytes.
 #[test]
-fn a_seek_end_pending_before_a_transfer_stays_on_the_line() {
+fn a_seek_end_pending_before_a_transfer_leaves_the_line_with_the_first_byte() {
     let mut fdc = Fdc::default();
     let mut disk = Disk {
-        sectors: vec![(ID, vec![0xa5], false)],
+        sectors: vec![(ID, vec![0xa5, 0x5a], false)],
         protected: false,
     };
     command(&mut fdc, &mut disk, &[0x0f, 1, 4]);
@@ -550,15 +593,23 @@ fn a_seek_end_pending_before_a_transfer_stays_on_the_line() {
     fdc.advance(seek_end);
     assert!(fdc.irq());
 
-    command(&mut fdc, &mut disk, &[0x46, 0, 7, 3, 9, 0, 9, 0, 1]);
+    command(&mut fdc, &mut disk, &[0x46, 0, 7, 3, 9, 0, 9, 0, 2]);
     assert!(fdc.irq());
+    assert_eq!(fdc.read_data(&disk), 0xa5);
+    assert!(!fdc.irq());
+
+    fdc.terminal_count();
+    result(&mut fdc, &mut disk);
+    assert!(fdc.irq(), "only Sense Interrupt Status takes the seek end");
+    command(&mut fdc, &mut disk, &[0x08]);
+    assert_eq!(fdc.read_data(&disk) & 0x23, 0x21);
+    assert!(!fdc.irq());
 }
 
-// Bubilator88Core raises the line again on TC in the result phase. The disk
-// firmware takes the No Data IRQ in its byte loop, then issues TC and halts
-// with interrupts enabled until it sees the IRQ again (Tir na Nog).
+// The disk firmware takes the No Data IRQ in its byte loop, then issues TC and
+// halts with interrupts enabled until it sees the IRQ again (Tir na Nog).
 #[test]
-fn terminal_count_after_an_acknowledged_no_data_result_raises_irq_again() {
+fn a_result_holds_the_line_through_tc_until_its_first_byte_is_read() {
     let mut fdc = Fdc::default();
     let mut disk = Disk {
         sectors: vec![(ID, vec![0x44], false)],
@@ -566,12 +617,10 @@ fn terminal_count_after_an_acknowledged_no_data_result_raises_irq_again() {
     };
     command(&mut fdc, &mut disk, &[0x46, 0, 7, 3, 0x10, 0, 0x10, 0, 1]);
     assert!(fdc.irq());
-    fdc.acknowledge_irq();
-    assert!(!fdc.irq());
-
     fdc.terminal_count();
     assert!(fdc.irq());
-    assert_eq!(result(&mut fdc, &mut disk), [0x40, 4, 0, 7, 3, 0x10, 0]);
+    assert_eq!(fdc.read_data(&disk), 0x40);
+    assert!(!fdc.irq());
 }
 
 // Bubilator88Core's `hasReadErrorStatus` leaves the control mark out: a Read

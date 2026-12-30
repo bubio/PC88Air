@@ -7,6 +7,9 @@
 # Writes dist/pc88air-<version>-linux-<arch>/: pc88air, the manual and the
 # licenses. This folder is what package-linux.sh puts in the ZIP.
 #
+# The executable is optimized with a profile (PGO) from a ROM-less training
+# load; armhf runs it under QEMU.
+#
 # SDL is linked statically. It loads X11, Wayland, ALSA, PulseAudio and
 # PipeWire at run time, so the executable starts on systems without some of
 # them, and builds in the drivers whose development packages are installed.
@@ -26,7 +29,25 @@ command -v readelf >/dev/null || fail 'readelf is required (binutils)'
 
 sdl_license="$(scripts/sdl-license.sh)"
 
-cargo build --locked --release -p pc88air "${cargo_target[@]}"
+# Profile-guided optimization: an instrumented build of the ROM-less training
+# load (crates/pc88-app/examples/pgo_train.rs) records which branches the
+# emulation takes, and the shipped build is optimized with that profile. Guest
+# output is unchanged; only the machine code differs.
+host="$(rustc -vV | sed -n 's/^host: //p')"
+profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
+[ -x "$profdata" ] ||
+    fail 'llvm-profdata was not found. Install it with: rustup component add llvm-tools'
+pgo="$root/target/pgo/$target"
+rm -rf "$pgo/raw"
+# --target keeps the flags away from build scripts, also in a native build.
+# Cargo adds these flags to those in .cargo/config.toml.
+build() {
+    cargo build --locked --release --target "$target" --config "target.$target.rustflags=['-C', '$1']" "${@:2}"
+}
+build "profile-generate=$pgo/raw" --target-dir "$pgo/build" -p pc88-app --example pgo_train
+"${runner[@]}" "$pgo/build/$target/release/examples/pgo_train"
+"$profdata" merge -o "$pgo/pc88air.profdata" "$pgo/raw"
+build "profile-use=$pgo/pc88air.profdata" -p pc88air
 
 mkdir -p dist
 rm -rf "$folder" "dist/$name.zip"
@@ -35,8 +56,10 @@ trap 'rm -rf "$stage"' EXIT
 package="$stage/$name"
 
 mkdir -p "$package/licenses"
-cp "$release/pc88air" "$package/"
-cp docs/manual.md "$package/MANUAL.md"
+cp "target/$target/release/pc88air" "$package/"
+# The manuals link to each other, and file names are case-sensitive here.
+sed 's/(manual\.ja\.md)/(MANUAL.ja.md)/' docs/manual.md >"$package/MANUAL.md"
+sed 's/(manual\.md)/(MANUAL.md)/' docs/manual.ja.md >"$package/MANUAL.ja.md"
 cp LICENSE "$package/LICENSE"
 cp crates/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
 cp "$sdl_license" "$package/licenses/SDL3-LICENSE.txt"

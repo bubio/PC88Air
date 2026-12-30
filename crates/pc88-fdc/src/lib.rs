@@ -9,6 +9,9 @@ pub const BYTE_CYCLES: u64 = 128;
 /// T-states per revolution at 300 RPM.
 pub const REVOLUTION_CYCLES: u64 = 800_000;
 const READ_RESULT_GRACE: u64 = 800;
+/// One unit of Specify's step rate time: the data sheet's 1 ms at 8 MHz, which
+/// is 2 ms at the 4 MHz a 2D drive runs the controller at.
+const STEP_UNIT_CYCLES: u64 = 2 * REVOLUTION_CYCLES / 200;
 const CONNECTED_DRIVES: usize = 2;
 
 const RQM: u8 = 0x80;
@@ -17,9 +20,15 @@ const EXM: u8 = 0x20;
 const BUSY: u8 = 0x10;
 const ABNORMAL: u8 = 0x40;
 const NOT_READY: u8 = 0x08;
+/// ST1: the track has no ID, or the sector no data field; ST2: the latter.
+const MISSING_MARK: u8 = 0x01;
 const NO_DATA: u8 = 0x04;
 const END_OF_CYLINDER: u8 = 0x80;
 const CONTROL_MARK: u8 = 0x40;
+/// Held in ST2's unused bit 7 after SK passed over a sector, until the read goes
+/// on past it: the next byte or the end of the read turns it into CM, and an
+/// earlier terminal count drops it. Never visible to the guest.
+const PASSED_OVER: u8 = 0x80;
 const DATA_ERROR: u8 = 0x20;
 
 /// A physical track selection, independent of a sector's recorded ID.
@@ -56,6 +65,16 @@ pub struct Sector<'a> {
     pub bytes: &'a [u8],
     pub deleted: bool,
     pub status: u8,
+}
+
+impl Sector<'_> {
+    /// D88 records a sector whose ID has no data field after it with no bytes,
+    /// with this status, or with both.
+    const NO_DATA_FIELD: u8 = 0xf0;
+
+    fn has_data_field(&self) -> bool {
+        !self.bytes.is_empty() && self.status != Self::NO_DATA_FIELD
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +145,7 @@ struct Transfer {
     /// The read follows slots, not records (EOT < R): the command's head
     /// select and H, which the TC result after the last slot is built from.
     logical: Option<(u8, u8)>,
-    previous_read: Option<Location>,
+    previous: Option<Location>,
     missing_id: Option<SectorId>,
     id: SectorId,
     /// The command's CHRN, which an N-mismatch read reports unchanged.
@@ -159,6 +178,14 @@ struct DiskResult {
 }
 
 impl DiskResult {
+    /// The result once the controller has gone on past any skipped sector.
+    fn settled(self) -> Self {
+        Self {
+            st2: settle_passed_over(self.st2),
+            ..self
+        }
+    }
+
     fn bytes(self) -> [u8; 7] {
         [
             self.st0,
@@ -209,7 +236,7 @@ struct Drive {
     seek: Option<Seek>,
     interrupt: Option<(u8, u8)>,
     seek_irq: bool,
-    /// The seek ended during execution; its IRQ waits for execution to end.
+    /// Keeps the seek's IRQ off the line until execution ends.
     seek_irq_held: bool,
 }
 
@@ -221,7 +248,8 @@ pub struct Fdc {
     drives: [Drive; 4],
     step_cycles: u64,
     result_irq: bool,
-    byte_irq_acknowledged: bool,
+    /// Unused. It keeps the layout of version 1 save states.
+    reserved: bool,
     /// Port F4's TD bit is clear: the 96TPI mechanism steps twice per cylinder.
     double_step: [bool; CONNECTED_DRIVES],
 }
@@ -232,9 +260,9 @@ impl Default for Fdc {
             now: 0,
             phase: Phase::Idle,
             drives: std::array::from_fn(|_| Drive::default()),
-            step_cycles: 16_000,
+            step_cycles: STEP_UNIT_CYCLES,
             result_irq: false,
-            byte_irq_acknowledged: false,
+            reserved: false,
             double_step: [false; CONNECTED_DRIVES],
         }
     }
@@ -321,10 +349,14 @@ impl Fdc {
             })
     }
 
+    /// The INT line. It is a level: the CPU's acknowledge does not reach the
+    /// controller, which drops the line once a data byte moves, the first
+    /// result byte is read or Sense Interrupt Status takes the seek end.
+    /// 摩訶迦羅's formatter halts twice on one result interrupt.
     pub fn irq(&self) -> bool {
         self.result_irq
             || self.drives.iter().any(|drive| self.seek_irq_visible(drive))
-            || !self.byte_irq_acknowledged && self.byte_ready()
+            || self.byte_ready()
     }
 
     /// A seek that ends during execution stays off the line until execution
@@ -339,16 +371,12 @@ impl Fdc {
         matches!(self.phase, Phase::Transfer(_) | Phase::DelayedResult { .. })
     }
 
-    /// Clears the delivered interrupt without consuming seek or command results.
-    pub fn acknowledge_irq(&mut self) {
-        self.result_irq = false;
-        let executing = self.executing();
+    /// Moving a data byte drops the line whatever raised it, as in
+    /// Bubilator88Core. A seek end still pending returns after execution.
+    fn hold_seek_irqs(&mut self) {
         for drive in &mut self.drives {
-            if !(drive.seek_irq_held && executing) {
-                drive.seek_irq = false;
-            }
+            drive.seek_irq_held = drive.seek_irq;
         }
-        self.byte_irq_acknowledged = self.byte_ready();
     }
 
     /// Returns the next byte-ready, result or seek boundary.
@@ -389,7 +417,7 @@ impl Fdc {
                 ..
             } if self.now >= *at => {
                 self.disk_result(
-                    *result,
+                    result.settled(),
                     terminal_id.filter(|_| result.st1 == END_OF_CYLINDER),
                 );
             }
@@ -421,8 +449,10 @@ impl Fdc {
         let Phase::Transfer(mut transfer) = std::mem::take(&mut self.phase) else {
             return 0xff;
         };
+        self.hold_seek_irqs();
         let byte = transfer.bytes[transfer.cursor];
         transfer.cursor += 1;
+        transfer.st2 = settle_passed_over(transfer.st2);
         if transfer.cursor == transfer.bytes.len() {
             self.finish_read_sector(transfer, media);
         } else {
@@ -475,10 +505,13 @@ impl Fdc {
         match &mut self.phase {
             Phase::Transfer(transfer) => {
                 let mut result = transfer.result(0);
-                if transfer.direction.reads() && !read_error(result.st1, result.st2) {
-                    result.id = transfer.next_read_id();
+                if !read_error(result.st1, result.st2) {
+                    if transfer.direction.reads() {
+                        result.id = transfer.next_read_id();
+                    }
+                    // The next sector is loaded but untouched.
                     if transfer.cursor == 0
-                        && let Some(previous) = transfer.previous_read
+                        && let Some(previous) = transfer.previous
                     {
                         result.st0 = (result.st0 & !4) | (previous.track.head << 2);
                     }
@@ -492,6 +525,7 @@ impl Fdc {
                 ..
             } if *read_tail || terminal_id.is_some() => {
                 let mut result = *result;
+                result.st2 &= !PASSED_OVER;
                 if let Some(id) = terminal_id {
                     result.st1 = 0;
                     result.st0 &= !ABNORMAL;
@@ -511,7 +545,7 @@ impl Fdc {
                 self.result_irq = true;
             }
             // As in Bubilator88Core, TC raises the result IRQ again even after
-            // the sub CPU acknowledged it, so its EI/HALT after TC wakes.
+            // the first result byte dropped it.
             Phase::Result { .. } => self.result_irq = true,
             _ => {}
         }
@@ -537,7 +571,7 @@ impl Fdc {
         };
         match bytes[0] & 0x1f {
             0x03 => {
-                self.step_cycles = u64::from(16 - (bytes[1] >> 4)) * 16_000;
+                self.step_cycles = u64::from(16 - (bytes[1] >> 4)) * STEP_UNIT_CYCLES;
                 // ND is ignored, as in Bubilator88Core: no DMA serves the
                 // controller, so data bytes always raise IRQ and show EXM.
                 // PC88Behavior's DISK.ROM specifies ND=0 and still expects this.
@@ -560,7 +594,6 @@ impl Fdc {
             0x07 | 0x0f => {
                 let target = if bytes[0] & 0x1f == 7 { 0 } else { bytes[2] };
                 let drive = &mut self.drives[usize::from(unit)];
-                drive.seek_irq_held = false;
                 if usize::from(unit) >= CONNECTED_DRIVES {
                     drive.interrupt = Some((unit | 0x20 | ABNORMAL | NOT_READY, cylinder));
                     drive.seek_irq = true;
@@ -607,14 +640,16 @@ impl Fdc {
         };
         let mut result = DiskResult {
             st0,
-            st1: NO_DATA,
+            st1: MISSING_MARK,
             st2: 0,
-            id: SectorId::default(),
+            id: [track.cylinder, track.head, 1, 1].into(),
         };
         let Some(phase) = self.rotation_phase(track.unit).filter(|_| count != 0) else {
             result.st0 |= ABNORMAL;
             if track.unit >= 2 || !media.ready(track.unit) {
                 result.st0 |= NOT_READY;
+                result.st1 = NO_DATA;
+                result.id = SectorId::default();
             }
             self.disk_result(result, None);
             return;
@@ -628,6 +663,8 @@ impl Fdc {
             result.st1 = 0;
         } else {
             result.st0 |= ABNORMAL;
+            result.st1 = NO_DATA;
+            result.id = SectorId::default();
         }
         self.phase = Phase::DelayedResult {
             at: self.now + u128::from(wait),
@@ -669,7 +706,7 @@ impl Fdc {
             end_record: bytes[6],
             multi_track: bytes[0] & 0x80 != 0,
             logical: None,
-            previous_read: None,
+            previous: None,
             missing_id: None,
             id,
             command_id: id,
@@ -698,13 +735,14 @@ impl Fdc {
             return;
         }
         if matches!(direction, Direction::Format { .. }) {
-            if bytes[3] == 0 || bytes[2] > 7 {
+            if bytes[3] == 0 {
                 self.disk_result(transfer.result(NO_DATA), None);
                 return;
             }
             transfer.bytes.resize(usize::from(bytes[3]) * 4, 0);
         } else {
             let phase = self.spindle_phase();
+            let mut searched = track;
             if matches!(opcode, 6 | 0x0c) {
                 let stepped = self.double_step_track(track);
                 let selection = select_read(media, track, stepped, id, bytes[6], bytes[0], phase);
@@ -712,11 +750,10 @@ impl Fdc {
                 transfer.missing_id = selection.missing_id;
                 transfer.logical = selection.logical.then_some((track.head, id.head));
             } else {
-                let track = if opcode == 2 {
-                    self.track_with_data(media, track)
-                } else {
-                    track
-                };
+                if opcode == 2 {
+                    searched = self.track_with_data(media, track);
+                }
+                let track = searched;
                 (transfer.locations, transfer.missing_id) =
                     select_sectors(media, track, id, bytes[6], bytes[0], phase, false);
                 // A write whose start sector is not on the PCN's track looks
@@ -732,27 +769,52 @@ impl Fdc {
                 }
             }
             if !transfer.load_sector(media) {
-                self.disk_result(transfer.result(NO_DATA), None);
+                // As in Bubilator88Core. F2グランプリSR's protection tells a
+                // read that finds no ID at all from one that finds others.
+                let missing = if !direction.reads() {
+                    NO_DATA | MISSING_MARK
+                } else if media.sector_count(searched) == 0 {
+                    MISSING_MARK
+                } else {
+                    NO_DATA
+                };
+                self.disk_result(transfer.result(missing), None);
                 return;
             }
         }
-        self.arm_transfer(transfer, 0);
+        self.start_sector(transfer);
+    }
+
+    /// Starts the loaded sector. One without a data field has no byte to wait
+    /// for, so the read ends there.
+    fn start_sector(&mut self, transfer: Transfer) {
+        if !transfer.bytes.is_empty() {
+            self.arm_transfer(transfer, 0);
+            return;
+        }
+        let mut result = transfer.result(0);
+        result.st2 |= transfer.st2 & PASSED_OVER;
+        self.phase = Phase::DelayedResult {
+            at: self.now + u128::from(READ_RESULT_GRACE),
+            result,
+            read_tail: true,
+            terminal_id: None,
+        };
     }
 
     fn arm_transfer(&mut self, mut transfer: Transfer, delay: u64) {
         transfer.ready_at = self.now + u128::from(delay);
-        self.byte_irq_acknowledged = false;
         self.phase = Phase::Transfer(transfer);
     }
 
     fn finish_read_sector(&mut self, mut transfer: Transfer, media: &impl Media) {
         let next = transfer.next_read_id();
-        transfer.previous_read = transfer.locations.pop_front();
+        transfer.previous = transfer.locations.pop_front();
         // Read Diagnostic reports ID and data errors but reads on to EOT.
         let continues = transfer.diagnostic.is_some() || !read_error(transfer.st1, transfer.st2);
         if continues && transfer.load_sector(media) {
             // The next sector's first byte can raise IRQ before terminal count.
-            self.arm_transfer(transfer, 0);
+            self.start_sector(transfer);
         } else {
             let clean = !read_error(transfer.st1, transfer.st2) && !transfer.size_error;
             let ending = if clean {
@@ -765,9 +827,16 @@ impl Fdc {
             } else {
                 0
             };
+            let passed_over = continues
+                && transfer.locations.is_empty()
+                && transfer.passed_over(transfer.missing_id);
+            let mut result = transfer.result(ending);
+            if passed_over {
+                result.st2 |= PASSED_OVER;
+            }
             self.phase = Phase::DelayedResult {
                 at: self.now + u128::from(READ_RESULT_GRACE),
-                result: transfer.result(ending),
+                result,
                 read_tail: true,
                 terminal_id: clean.then_some(next),
             };
@@ -778,6 +847,7 @@ impl Fdc {
         let Phase::Transfer(mut transfer) = std::mem::take(&mut self.phase) else {
             return;
         };
+        self.hold_seek_irqs();
         transfer.bytes[transfer.cursor] = value;
         transfer.cursor += 1;
         if transfer.cursor < transfer.bytes.len() {
@@ -785,12 +855,15 @@ impl Fdc {
             return;
         }
         let result = match transfer.direction {
-            Direction::Write { deleted } => match transfer.locations.pop_front() {
-                Some(location) => {
-                    media.write_sector(location.track, location.slot, &transfer.bytes, deleted)
+            Direction::Write { deleted } => {
+                transfer.previous = transfer.locations.pop_front();
+                match transfer.previous {
+                    Some(location) => {
+                        media.write_sector(location.track, location.slot, &transfer.bytes, deleted)
+                    }
+                    None => Err(MediaError::MissingSector),
                 }
-                None => Err(MediaError::MissingSector),
-            },
+            }
             Direction::Format { track, fill } => {
                 let ids: Vec<SectorId> = transfer
                     .bytes
@@ -801,11 +874,7 @@ impl Fdc {
                     .map(Into::into)
                     .collect();
                 transfer.id = ids.last().copied().unwrap_or(transfer.id);
-                if ids.iter().any(|id| id.size > 7) {
-                    Err(MediaError::WriteFailed)
-                } else {
-                    media.format_track(track, &ids, fill)
-                }
+                media.format_track(track, &ids, fill)
             }
             Direction::Read => return,
         };
@@ -866,12 +935,15 @@ impl Fdc {
             terminal_id,
         };
         self.result_irq = irq;
+        for drive in &mut self.drives {
+            drive.seek_irq_held = false;
+        }
     }
 }
 
 impl Transfer {
     fn next_read_id(&self) -> SectorId {
-        if self.cursor == 0 && self.previous_read.is_some() {
+        if self.cursor == 0 && self.previous.is_some() {
             return self.id;
         }
         if let Some(next) = self.locations.get(1) {
@@ -905,11 +977,12 @@ impl Transfer {
 
     fn result(&self, st1: u8) -> DiskResult {
         let st1 = st1 | self.st1 | if self.size_error { DATA_ERROR } else { 0 };
-        let abnormal = read_error(st1, self.st2);
+        let st2 = self.st2 & !PASSED_OVER;
+        let abnormal = read_error(st1, st2);
         DiskResult {
             st0: self.st0 | if abnormal { ABNORMAL } else { 0 },
             st1,
-            st2: self.st2,
+            st2,
             id: if self.size_error {
                 self.command_id
             } else {
@@ -918,16 +991,42 @@ impl Transfer {
         }
     }
 
+    /// Whether SK passed over sectors since the last one read, when the read
+    /// went on to `reached`, or to EOT if that is `None`. `select_sectors`
+    /// takes consecutive records, so a gap can only be a skipped sector.
+    fn passed_over(&self, reached: Option<SectorId>) -> bool {
+        if self.expected_deleted.is_none() || self.logical.is_some() {
+            return false;
+        }
+        let sought = match self.previous {
+            None => Some(self.command_id),
+            Some(Location { id, .. }) if id.record < self.end_record => Some(SectorId {
+                record: id.record + 1,
+                ..id
+            }),
+            Some(Location { track, id, .. }) => {
+                (self.multi_track && track.head == 0).then_some(SectorId {
+                    head: 1,
+                    record: 1,
+                    ..id
+                })
+            }
+        };
+        sought != reached
+    }
+
+    /// Loads the next sector, or returns false if there is none. `bytes` stays
+    /// empty for a read of a sector without a data field.
     fn load_sector(&mut self, media: &impl Media) -> bool {
         let Some(location) = self.locations.front() else {
             return false;
         };
-        let Some(sector) = media
-            .sector(location.track, location.slot)
-            .filter(|sector| !sector.bytes.is_empty())
-        else {
+        let Some(sector) = media.sector(location.track, location.slot) else {
             return false;
         };
+        if self.passed_over(Some(location.id)) {
+            self.st2 |= PASSED_OVER;
+        }
         self.id = location.id;
         self.st0 = (self.st0 & !4) | (location.track.head << 2);
         self.bytes.clear();
@@ -940,7 +1039,25 @@ impl Transfer {
             {
                 self.st2 |= CONTROL_MARK;
             }
-            if !matches!(sector.status, 0 | 0x10) {
+            let missing = !sector.has_data_field();
+            // As in Bubilator88Core, a read at another N takes the gap after the
+            // ID for the data unless the image says there is no data mark.
+            if missing
+                && self.diagnostic.is_none()
+                && (location.commanded_size.is_none() || sector.status == Sector::NO_DATA_FIELD)
+            {
+                let (st1, st2) = match sector.status {
+                    0xa0 => (DATA_ERROR, 0),
+                    0xb0 => (DATA_ERROR, DATA_ERROR),
+                    _ => (MISSING_MARK, MISSING_MARK),
+                };
+                self.st1 |= st1;
+                self.st2 |= st2;
+                self.size_error |= location.commanded_size.is_some();
+                return true;
+            }
+            // Read Diagnostic passes over the place of a missing field.
+            if !(missing && self.diagnostic.is_some()) && !matches!(sector.status, 0 | 0x10) {
                 self.st1 |= DATA_ERROR;
                 if sector.status == 0xb0 {
                     self.st2 |= 0x20;
@@ -963,9 +1080,11 @@ impl Transfer {
                 }
                 diagnostic.expected.record = diagnostic.expected.record.wrapping_add(1);
                 if sector.bytes.len() != diagnostic.length {
-                    // The CRC is checked at the commanded length, so it fails.
-                    self.st1 |= 0x20;
-                    self.st2 |= 0x20;
+                    if !missing {
+                        // The CRC is checked at the commanded length, so it fails.
+                        self.st1 |= 0x20;
+                        self.st2 |= 0x20;
+                    }
                     let location = *location;
                     self.bytes = raw_track::continuation(
                         media,
@@ -978,7 +1097,12 @@ impl Transfer {
             }
             self.bytes.extend_from_slice(sector.bytes);
         } else {
-            self.bytes.resize(sector.bytes.len(), 0);
+            // The controller writes the data mark itself, so the ID is enough.
+            let size = match sector.bytes.len() {
+                0 => 0x80 << sector.id.size.min(7),
+                recorded => recorded,
+            };
+            self.bytes.resize(size, 0);
         }
         true
     }
@@ -988,6 +1112,14 @@ impl Transfer {
 /// the read goes on past the deleted sector and keeps CM in ST2.
 fn read_error(st1: u8, st2: u8) -> bool {
     st1 != 0 || st2 & !CONTROL_MARK != 0
+}
+
+fn settle_passed_over(st2: u8) -> u8 {
+    if st2 & PASSED_OVER == 0 {
+        st2
+    } else {
+        st2 & !PASSED_OVER | CONTROL_MARK
+    }
 }
 
 fn command_len(command: u8) -> usize {
@@ -1315,7 +1447,9 @@ fn select_sectors(
             let read = matches!(command & 0x1f, 6 | 0x0c);
             let wrong_mark = read && deleted != (command & 0x1f == 0x0c);
             // Without SK a wrong mark only sets CM, and the read goes on to EOT
-            // as in Bubilator88Core's `resolveReadSequence`.
+            // as in Bubilator88Core's `resolveReadSequence`. With SK the sector is
+            // passed over as on the uPD765; Bubilator88Core still reads it.
+            // Both set CM: `Transfer::passed_over` finds the gap this leaves.
             if !wrong_mark || command & 0x20 == 0 {
                 selected.push_back(Location {
                     track: physical,

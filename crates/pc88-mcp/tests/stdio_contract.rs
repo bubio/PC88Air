@@ -405,9 +405,9 @@ fn handler_replays_the_pinned_reference() {
 fn check_catalog(handler: &mut Handler<'_, FsStorage>, fixed: &Value, real_time: bool) {
     let reply = request(handler, "tools/list", json!({}));
     let actual = array(&reply["result"]["tools"]);
-    // Beyond the pinned catalog: `set_volume` and `run_sequence` are PC88Air
-    // extensions; the debugging tools are reference tools it did not capture.
-    assert_eq!(actual.len(), if real_time { 24 } else { 21 });
+    // Beyond the pinned catalog: `set_volume`, `run_sequence` and
+    // `measure_speed` are PC88Air extensions; the debugging tools are reference tools it did not capture.
+    assert_eq!(actual.len(), if real_time { 25 } else { 22 });
     for name in [
         "read_memory",
         "wait_for",

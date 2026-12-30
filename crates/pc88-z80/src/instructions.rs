@@ -1,5 +1,5 @@
-use crate::bus::{BusCycle, BusRequest, BusResponse, CycleSink};
-use crate::{InterruptMode, Registers, Z80};
+use crate::bus::{BusCycle, BusRequest, BusResponse, CycleSink, LoopPoint};
+use crate::{Decode, InterruptMode, Phase, Registers, Z80};
 
 const C: u8 = 1;
 const N: u8 = 2;
@@ -71,7 +71,18 @@ impl State {
         }
     }
 
-    pub fn commit(self, cpu: &mut Z80) {
+    pub fn commit(mut self, cpu: &mut Z80) {
+        self.end_instruction();
+        self.store(cpu);
+    }
+
+    /// Settles Q, which SCF and CCF read, for the instruction that follows.
+    fn end_instruction(&mut self) {
+        self.q = if self.flags_written { self.f() } else { 0 };
+        self.flags_written = false;
+    }
+
+    fn store(self, cpu: &mut Z80) {
         cpu.registers = self.reg;
         cpu.iff1 = self.iff1;
         cpu.iff2 = self.iff2;
@@ -79,7 +90,7 @@ impl State {
         cpu.halted = self.halted;
         cpu.inhibit_irq = self.inhibit_irq;
         cpu.wz = self.wz;
-        cpu.q = if self.flags_written { self.f() } else { 0 };
+        cpu.q = self.q;
     }
 
     fn a(self) -> u8 {
@@ -162,6 +173,19 @@ impl State {
         );
     }
 
+    fn inc_dec(&mut self, value: u8, decrement: bool) -> u8 {
+        let (result, flags) = arithmetic8(value, 1, 0, decrement);
+        self.set_f((flags & !C) | (self.f() & C));
+        result
+    }
+
+    fn rotate_a(&mut self, operation: u8) {
+        let f = self.f();
+        let (result, carry) = rotate(operation, self.a(), f & C);
+        self.set_a(result);
+        self.set_f(f & (S | Z | PV) | (result & XY) | carry);
+    }
+
     fn step_pair(&mut self, pair: u8, index: Option<Index>, decrement: bool) {
         let value = self.pair(pair, index);
         self.set_pair(
@@ -237,13 +261,37 @@ impl Z80 {
         &mut self,
         limit: u64,
         read: impl Fn(u16) -> u8,
+        step: impl FnMut(u64),
+    ) -> Option<u64> {
+        self.run_registers_with::<false>(limit, read, step, &mut PolledPort::default())
+    }
+
+    /// Like `run_registers`, but `IN A,(n)` can read `poll` without stopping.
+    /// A loop that only waits for it, or counts down meanwhile, is skipped
+    /// without its `step`s.
+    pub fn run_registers_polling(
+        &mut self,
+        limit: u64,
+        read: impl Fn(u16) -> u8,
+        step: impl FnMut(u64),
+        poll: &mut PolledPort,
+    ) -> Option<u64> {
+        self.run_registers_with::<true>(limit, read, step, poll)
+    }
+
+    fn run_registers_with<const POLLS: bool>(
+        &mut self,
+        limit: u64,
+        read: impl Fn(u16) -> u8,
         mut step: impl FnMut(u64),
+        poll: &mut PolledPort,
     ) -> Option<u64> {
         if !self.at_instruction_boundary() || self.halted || self.nmi_pending || self.irq_asserted {
             return None;
         }
         let mut state = State::from_cpu(self);
         let mut t = self.t_states;
+        let mut waiting = WaitingLoop::<POLLS>::default();
         // A taken JR is the longest supported instruction. Near a deadline
         // the ordinary cycle path can suspend partway through it.
         while limit.saturating_sub(t) >= 12 {
@@ -255,6 +303,20 @@ impl Z80 {
             let mut refresh = 1;
             let mut cycles = 4;
             let flags = match op {
+                0xdb if POLLS
+                    && let low = read(next)
+                    && low == poll.port
+                    && t + 11 < poll.until =>
+                {
+                    state.in_a(u16::from_be_bytes([state.a(), low]), poll.value);
+                    poll.reads = poll.reads.wrapping_add(1);
+                    waiting.uses(A);
+                    next = next.wrapping_add(1);
+                    step(t + 4);
+                    step(t + 7);
+                    cycles = 11;
+                    false
+                }
                 0xdb => {
                     if t != self.t_states {
                         state.commit(self);
@@ -269,21 +331,49 @@ impl Z80 {
                     self.t_states = t + 7;
                     self.responses.push(BusResponse::Read(low));
                     self.next_access = Some(Access::new(BusCycle::IoRead(port), 4));
-                    self.phase =
-                        super::Phase::Execute(Instruction::Base(op, None), State::from_cpu(self));
+                    self.phase = Phase::Execute(Instruction::Base(op, None), State::from_cpu(self));
                     return Some(t);
                 }
                 0x00 => false,
+                0x04..=0x3d if (z == 4 || z == 5) && y != 6 => {
+                    let value = state.inc_dec(state.reg8(y, None), z == 5);
+                    state.set_reg8(y, None, value);
+                    if z == 5 {
+                        waiting.decrements(y);
+                    } else {
+                        waiting.uses(y);
+                    }
+                    true
+                }
+                0x07 | 0x0f | 0x17 | 0x1f => {
+                    state.rotate_a(y);
+                    waiting.uses(A);
+                    true
+                }
+                0xc6..=0xfe if z == 6 => {
+                    state.alu(y, read(next));
+                    waiting.uses(A);
+                    next = next.wrapping_add(1);
+                    step(t + 4);
+                    cycles = 7;
+                    true
+                }
                 0x40..=0x7f if y != 6 && z != 6 => {
+                    waiting.uses(y);
+                    waiting.uses(z);
                     state.set_reg8(y, None, state.reg8(z, None));
                     false
                 }
                 0x80..=0xbf if z != 6 => {
+                    waiting.uses(A);
+                    waiting.uses(z);
                     state.alu(y, state.reg8(z, None));
                     true
                 }
                 0x03..=0x3b if z == 3 => {
                     state.step_pair(y >> 1, None, y & 1 != 0);
+                    waiting.uses(y);
+                    waiting.uses(y ^ 1);
                     step(t + 4);
                     cycles = 6;
                     false
@@ -294,6 +384,7 @@ impl Z80 {
                         break;
                     }
                     let value = state.reg8(code & 7, None);
+                    waiting.uses(code & 7);
                     state.test_bit((code >> 3) & 7, value, value);
                     next = next.wrapping_add(1);
                     refresh = 2;
@@ -314,6 +405,19 @@ impl Z80 {
                     }
                     false
                 }
+                // `WaitingLoop` does not foresee the other flags JP can test.
+                0xc3 | 0xc2 | 0xca | 0xd2 | 0xda => {
+                    let target = u16::from_le_bytes([read(next), read(next.wrapping_add(1))]);
+                    next = next.wrapping_add(2);
+                    step(t + 4);
+                    step(t + 7);
+                    cycles = 10;
+                    if op == 0xc3 || state.condition(y) {
+                        next = target;
+                    }
+                    state.wz = target;
+                    false
+                }
                 _ => break,
             };
             state.flags_written = flags;
@@ -322,6 +426,12 @@ impl Z80 {
             state.reg.r = (state.reg.r & 0x80) | (state.reg.r.wrapping_add(refresh) & 0x7f);
             t += cycles;
             step(t);
+            if POLLS && flags {
+                waiting.counter_set_flags = op & 0xc7 == 0x05;
+            }
+            if POLLS && next <= pc {
+                waiting.skip(&mut state, &mut t, limit, poll);
+            }
         }
         if t != self.t_states {
             state.commit(self);
@@ -331,46 +441,237 @@ impl Z80 {
     }
 }
 
-/// The result of one run, and where the CPU's T-state count got to.
-pub(crate) struct Outcome {
-    pub result: Pending<State>,
+/// A port that `Z80::run_registers` can read.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PolledPort {
+    pub port: u8,
+    pub value: u8,
+    /// The first T-state at which its value may have changed.
+    pub until: u64,
+    /// Reads made, including those of skipped passes.
+    pub reads: u32,
+}
+
+/// Register code of A.
+const A: u8 = 7;
+
+/// Recognizes a loop that `Z80::run_registers` can skip: each pass leaves the
+/// same state, except for one register that it only decrements. Without
+/// `POLLS` it costs nothing.
+#[derive(Default)]
+struct WaitingLoop<const POLLS: bool> {
+    previous: Option<Pass>,
+    /// Registers used since then other than by DEC, one bit per code.
+    used: u8,
+    /// The latest register that DEC changed.
+    counter: Option<u8>,
+    /// Whether the flags, except carry, come from the latest DEC.
+    counter_set_flags: bool,
+}
+
+/// Where a pass ended, after a backward jump.
+#[derive(Clone, Copy)]
+struct Pass {
+    /// Without R, which changes on every pass.
+    state: State,
+    refresh: u8,
+    t_states: u64,
+    reads: u32,
+}
+
+impl<const POLLS: bool> WaitingLoop<POLLS> {
+    fn uses(&mut self, register: u8) {
+        if POLLS {
+            self.used |= 1 << register;
+        }
+    }
+
+    fn decrements(&mut self, register: u8) {
+        if POLLS {
+            self.counter = Some(register);
+        }
+    }
+
+    /// Called after a backward jump. Skips the passes that end by `limit` and
+    /// before the counter reaches zero. The jumps test only Z and C: DEC keeps
+    /// C, and leaves Z clear until then.
+    fn skip(&mut self, state: &mut State, t: &mut u64, limit: u64, poll: &mut PolledPort) {
+        let now = Pass {
+            state: state.without_refresh(),
+            refresh: state.reg.r,
+            t_states: *t,
+            reads: poll.reads,
+        };
+        let used = std::mem::take(&mut self.used);
+        let counter = self.counter.take();
+        let Some(before) = self.previous.replace(now) else {
+            return;
+        };
+        let limit = limit.min(poll.until.saturating_sub(1));
+        let mut passes = limit.saturating_sub(*t) / (*t - before.t_states);
+        if before.state != now.state {
+            let Some(register) = counter.filter(|r| self.counter_set_flags && used & (1 << r) == 0)
+            else {
+                return;
+            };
+            let left = state.reg8(register, None);
+            let mut expected = before.state;
+            expected.set_reg8(register, None, left);
+            expected.set_f((before.state.f() & (Z | C)) | (state.f() & !(Z | C)));
+            expected.flags_written = state.flags_written;
+            if expected != now.state || before.state.reg8(register, None) != left.wrapping_add(1) {
+                return;
+            }
+            passes = passes.min(u64::from(left.saturating_sub(1)));
+            if passes == 0 {
+                return;
+            }
+            // Repeat the last DEC for its flags.
+            let value = state.inc_dec(left - passes as u8 + 1, true);
+            state.set_reg8(register, None, value);
+            state.flags_written = now.state.flags_written;
+        }
+        let refresh = now.refresh.wrapping_sub(before.refresh);
+        let refresh = now.refresh.wrapping_add(refresh.wrapping_mul(passes as u8));
+        state.reg.r = (now.refresh & 0x80) | (refresh & 0x7f);
+        *t += passes * (now.t_states - before.t_states);
+        let reads = now.reads.wrapping_sub(before.reads);
+        poll.reads = poll.reads.wrapping_add(reads.wrapping_mul(passes as u32));
+        // The next pass is compared with this one.
+        self.previous = None;
+    }
+}
+
+/// Where an instruction began.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InstructionStart {
     pub t_states: u64,
+    pub pc: u16,
+}
+
+impl Z80 {
+    /// Executes whole instructions while the sink performs their cycles. The
+    /// registers stay in one working state instead of moving to and from the
+    /// CPU for each instruction. The caller holds the interrupt lines stable.
+    ///
+    /// Stops where the interrupt lines must be sampled again: at an interrupt,
+    /// or once the CPU halts. Also stops at a cycle the sink declines, which is
+    /// left to `request_cycle`; if that is inside an instruction, returns where
+    /// the instruction began.
+    pub fn run_instructions<S: CycleSink>(&mut self, sink: &mut S) -> Option<InstructionStart> {
+        if !self.at_instruction_boundary() || self.halted || self.nmi_pending {
+            return None;
+        }
+        let mut state = State::from_cpu(self);
+        while !state.halted && !(self.irq_asserted && state.iff1 && !state.inhibit_irq) {
+            let start = InstructionStart {
+                t_states: self.t_states,
+                pc: state.reg.pc,
+            };
+            let mut decode = Decode::Opcode(None);
+            let instruction = loop {
+                let Some(byte) = self.fetch_with(state.reg.pc, sink) else {
+                    state.store(self);
+                    if self.t_states == start.t_states {
+                        return None;
+                    }
+                    self.phase = Phase::Decode(decode);
+                    return Some(start);
+                };
+                state.inhibit_irq = false;
+                state.reg.pc = state.reg.pc.wrapping_add(1);
+                state.reg.r = (state.reg.r & 0x80) | (state.reg.r.wrapping_add(1) & 0x7f);
+                match (decode, byte) {
+                    (Decode::Cb, _) => break Instruction::Cb(byte),
+                    (Decode::Ed, _) => break Instruction::Ed(byte),
+                    (_, 0xdd | 0xfd) => {
+                        state.q = 0;
+                        let index = if byte == 0xdd { Index::Ix } else { Index::Iy };
+                        decode = Decode::Opcode(Some(index));
+                    }
+                    (_, 0xed) => decode = Decode::Ed,
+                    (Decode::Opcode(Some(index)), 0xcb) => break Instruction::IndexedCb(index),
+                    (_, 0xcb) => decode = Decode::Cb,
+                    (Decode::Opcode(index), _) => break Instruction::Base(byte, index),
+                    _ => unreachable!("only opcodes and prefixes are decoded here"),
+                }
+            };
+            let decoded = state;
+            let result = instruction.run(&mut state, &mut self.responses, sink, &mut self.t_states);
+            if let Err(access) = result {
+                decoded.store(self);
+                self.phase = Phase::Execute(instruction, decoded);
+                self.next_access = Some(access);
+                return Some(start);
+            }
+            self.responses.clear();
+            state.end_instruction();
+            // A block instruction that repeats itself changes its counter. An
+            // interrupt that IFF1 or a RETN could let in ends the repetition.
+            if state.reg.pc <= start.pc
+                && !matches!(instruction, Instruction::Ed(_))
+                && !(self.irq_asserted && (state.iff1 || state.iff2))
+            {
+                let point = LoopPoint {
+                    state: state.without_refresh(),
+                    refresh: state.reg.r,
+                    t_states: self.t_states,
+                };
+                if let Some(skip) = sink.at_loop(point) {
+                    skip.apply(&mut state.reg, &mut self.t_states);
+                }
+            }
+        }
+        state.store(self);
+        None
+    }
+
+    fn fetch_with<S: CycleSink>(&mut self, pc: u16, sink: &mut S) -> Option<u8> {
+        let request = BusRequest {
+            cycle: BusCycle::OpcodeFetch(pc),
+            started_at: self.t_states,
+            completes_at: self.t_states.checked_add(4)?,
+        };
+        let (response, end) = sink.perform(request)?;
+        self.t_states = end;
+        match response {
+            BusResponse::Read(byte) => Some(byte),
+            BusResponse::Written => unreachable!("a fetch reads a byte"),
+        }
+    }
 }
 
 struct Execute<'a, S> {
-    state: State,
+    state: &'a mut State,
     /// Responses recorded so far. Cycles the sink performs are appended, so
     /// the resumable path can replay them if the sink declines a later one.
     responses: &'a mut Vec<BusResponse>,
     replayed: usize,
     sink: &'a mut S,
-    t_states: u64,
+    t_states: &'a mut u64,
 }
 
 impl Instruction {
     /// Replays the recorded responses, then lets `sink` perform the cycles
-    /// after them until it declines one or the instruction ends.
+    /// after them until it declines one or the instruction ends. Declining
+    /// leaves `state` partly updated.
     #[inline(always)]
     pub fn run<S: CycleSink>(
         self,
-        state: State,
+        state: &mut State,
         responses: &mut Vec<BusResponse>,
         sink: &mut S,
-        t_states: u64,
-    ) -> Outcome {
+        t_states: &mut u64,
+    ) -> Pending {
         // Only local state is replayed; the machine commits each bus access once.
-        let mut cpu = Execute {
+        Execute {
             state,
             responses,
             replayed: 0,
             sink,
             t_states,
-        };
-        let result = cpu.instruction(self).map(|()| cpu.state);
-        Outcome {
-            result,
-            t_states: cpu.t_states,
         }
+        .instruction(self)
     }
 }
 
@@ -408,7 +709,7 @@ impl<S: CycleSink> Execute<'_, S> {
         let access = Access::new(cycle, duration);
         let request = BusRequest {
             cycle,
-            started_at: self.t_states,
+            started_at: *self.t_states,
             completes_at: self
                 .t_states
                 .checked_add(u64::from(duration))
@@ -417,7 +718,7 @@ impl<S: CycleSink> Execute<'_, S> {
         let (response, completes_at) = self.sink.perform(request).ok_or(access)?;
         self.responses.push(response);
         self.replayed += 1;
-        self.t_states = completes_at;
+        *self.t_states = completes_at;
         Ok(response)
     }
 
@@ -601,10 +902,10 @@ impl<S: CycleSink> Execute<'_, S> {
                     let address = self.memory_operand(index)?;
                     let value = self.read(address)?;
                     self.idle(1)?;
-                    let value = self.inc_dec(value, z == 5);
+                    let value = self.state.inc_dec(value, z == 5);
                     self.write(address, value)?;
                 } else {
-                    let value = self.inc_dec(self.state.reg8(y, index), z == 5);
+                    let value = self.state.inc_dec(self.state.reg8(y, index), z == 5);
                     self.state.set_reg8(y, index, value);
                 }
             }
@@ -766,22 +1067,12 @@ impl<S: CycleSink> Execute<'_, S> {
         Ok(())
     }
 
-    fn inc_dec(&mut self, value: u8, decrement: bool) -> u8 {
-        let (result, flags) = arithmetic8(value, 1, 0, decrement);
-        self.state.set_f((flags & !C) | (self.state.f() & C));
-        result
-    }
-
     fn accumulator(&mut self, operation: u8) {
         let a = self.state.a();
         let f = self.state.f();
         let preserved = f & (S | Z | PV);
         match operation {
-            0..=3 => {
-                let (result, carry) = rotate(operation, a, f & C);
-                self.state.set_a(result);
-                self.state.set_f(preserved | (result & XY) | carry);
-            }
+            0..=3 => self.state.rotate_a(operation),
             4 => {
                 let (result, half, carry) = daa(a, f);
                 self.state.set_a(result);

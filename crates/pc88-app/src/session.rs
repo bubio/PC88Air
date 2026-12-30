@@ -376,3 +376,179 @@ impl Session {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::{FakeStorage, disk};
+    use crate::{BootSource, CpuClock};
+    use pc88_machine::RhythmVoice;
+    use std::num::NonZeroU32;
+
+    const COLD: Reset = Reset::Cold(BootPatch {
+        basic_mode: None,
+        cpu_clock: None,
+        boot_source: None,
+        ext_ram: None,
+    });
+
+    #[test]
+    fn a_cold_reset_reads_the_roms_again_and_clears_ram() {
+        let storage = FakeStorage::with_disks(&[]);
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        let blank = session.machine.peek_main_memory(0x9000);
+        let marker = !blank;
+        session.machine.write_main_memory(0x9000, marker);
+        storage.files().roms.as_mut().unwrap().n88 = vec![0x76];
+        session.reset(Reset::Warm, &storage, &[]).unwrap();
+        assert_eq!(session.machine.peek_main_memory(0x9000), marker);
+        assert_eq!(session.machine.peek_main_memory(0), 0xf3);
+        session.reset(COLD, &storage, &[]).unwrap();
+        assert_eq!(session.machine.peek_main_memory(0x9000), blank);
+        assert_eq!(session.machine.peek_main_memory(0), 0x76);
+    }
+
+    #[test]
+    fn only_the_builtin_boot_rom_survives_a_missing_rom_file() {
+        for builtin in [false, true] {
+            let storage = FakeStorage::with_disks(&[]);
+            if builtin {
+                storage.files().roms = Some(RomSet::builtin_boot());
+            }
+            let mut session = storage.open(SessionMode::Paused, [None, None]);
+            assert_eq!(session.snapshot().builtin_boot_rom, builtin);
+            storage.files().roms = None;
+            let before = session.snapshot();
+            let result = session.reset(COLD, &storage, &[]);
+            if builtin {
+                result.unwrap();
+                assert!(session.snapshot().builtin_boot_rom);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(LaunchError::Storage(StorageError::MissingRom { .. }))
+                ));
+                assert_eq!(session.snapshot(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reset_applies_the_settings_and_picks_the_boot_source_again() {
+        // Port 40H reports a ROM boot in bit 3.
+        let rom_boot = |session: &mut Session| session.machine.read_main_port(0x40) & 8 != 0;
+        let storage = FakeStorage::with_disks(&["a"]);
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        assert!(rom_boot(&mut session));
+        session
+            .change_mount(Drive::One, Some(disk("a")), &storage)
+            .unwrap();
+        let clock = Some(CpuClock::Mhz4);
+        let patch = BootPatch {
+            cpu_clock: clock,
+            ..BootPatch::default()
+        };
+        let active = session
+            .reset(Reset::Cold(patch), &storage, &[])
+            .unwrap()
+            .value;
+        assert_eq!(active.boot_source, ResolvedSource::Disk);
+        assert!(!rom_boot(&mut session));
+        assert_eq!(session.machine.profile().main_cpu_clock, CpuClock::Mhz4);
+        assert_eq!(
+            session.snapshot().active_config.boot_source,
+            BootSource::Auto
+        );
+        session.change_mount(Drive::One, None, &storage).unwrap();
+        let active = session.reset(Reset::Warm, &storage, &[]).unwrap().value;
+        assert_eq!(active.boot_source, ResolvedSource::Rom);
+        assert_eq!(active.cpu_clock, CpuClock::Mhz4);
+        assert!(rom_boot(&mut session));
+    }
+
+    #[test]
+    fn a_reserved_drive_blocks_a_reset() {
+        let storage = FakeStorage::with_disks(&[]);
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        session.reserve_drive(Drive::Two).unwrap();
+        let before = session.snapshot();
+        assert!(matches!(
+            session.reset(Reset::Warm, &storage, &[]),
+            Err(LaunchError::State(SessionError::DriveReserved(Drive::Two)))
+        ));
+        assert_eq!(session.snapshot(), before);
+        session.release_drive(Drive::Two);
+        session.reset(Reset::Warm, &storage, &[]).unwrap();
+    }
+
+    #[test]
+    fn rhythm_samples_play_before_and_after_a_reset() {
+        let plays = |session: &mut Session| {
+            for (register, value) in [(0x11, 0x3f), (0x18, 0xdf), (0x10, 0x01)] {
+                session.machine.write_main_port(0x44, register);
+                session.machine.write_main_port(0x45, value);
+            }
+            let pcm = session.explicit_frame().unwrap().value;
+            pcm.samples.iter().any(|sample| *sample != [0; 2])
+        };
+        let storage = FakeStorage::with_disks(&[]);
+        let mut silent = storage.open(SessionMode::Paused, [None, None]);
+        assert!(!plays(&mut silent));
+        storage.files().rhythm = vec![RhythmSample {
+            voice: RhythmVoice::BassDrum,
+            rate: NonZeroU32::new(48_000).unwrap(),
+            samples: vec![[8000; 2]; 4800].into(),
+        }];
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        assert!(plays(&mut session));
+        session.reset(COLD, &storage, &[]).unwrap();
+        assert!(plays(&mut session));
+    }
+
+    #[test]
+    fn only_a_running_session_advances_by_itself() {
+        let storage = FakeStorage::with_disks(&[]);
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        assert!(session.automatic_frame().unwrap().is_none());
+        let generation = session.set_running(true).unwrap().generation;
+        assert_eq!(session.set_running(true).unwrap().generation, generation);
+        assert_eq!(session.snapshot().mode, SessionMode::Running);
+        let block = session.automatic_frame().unwrap().unwrap();
+        assert!(!block.samples.is_empty());
+        assert_eq!(session.snapshot().frame_count, 1);
+        assert_eq!(session.snapshot().generation, generation + 1);
+        // An explicit frame pauses the session first.
+        session.explicit_frame().unwrap();
+        assert_eq!(session.snapshot().mode, SessionMode::Paused);
+        assert_eq!(session.snapshot().frame_count, 2);
+        assert!(session.automatic_frame().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_closing_session_refuses_every_change() {
+        let storage = FakeStorage::with_disks(&["a"]);
+        let mut session = storage.open(SessionMode::Paused, [None, None]);
+        session.close_media(&storage, false).unwrap();
+        let before = session.snapshot();
+        let closing = Err(SessionError::Closing);
+        let key = Key::new(2, 1).unwrap();
+        assert_eq!(session.set_guest_key(key, true).map(|_| ()), closing);
+        assert_eq!(session.explicit_frame().map(|_| ()), closing);
+        assert_eq!(session.set_running(true).map(|_| ()), closing);
+        assert_eq!(session.set_volume(Volume::FULL).map(|_| ()), closing);
+        assert_eq!(session.reserve_drive(Drive::One), closing);
+        assert_eq!(
+            session.stage_boot(BootConfig::default()).map(|_| ()),
+            closing
+        );
+        assert!(matches!(
+            session.reset(Reset::Warm, &storage, &[]),
+            Err(LaunchError::State(SessionError::Closing))
+        ));
+        assert!(matches!(
+            session.change_mount(Drive::One, Some(disk("a")), &storage),
+            Err(LaunchError::State(SessionError::Closing))
+        ));
+        assert_eq!(session.snapshot(), before);
+    }
+}

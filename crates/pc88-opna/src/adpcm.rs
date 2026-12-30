@@ -1,5 +1,7 @@
 //! YM2608 ADPCM data port and Delta-N playback.
 
+use std::num::NonZeroU64;
+
 const RAM_SIZE: usize = 256 * 1024;
 const RAM_MASK: usize = RAM_SIZE - 1;
 const BASE_PERIOD: u64 = 144;
@@ -130,9 +132,44 @@ impl Adpcm {
         self.flags | if self.playing { PCM_BUSY } else { 0 }
     }
 
-    /// Playback and memory transfers raise EOS or BRDY without a register access.
-    pub(super) fn may_change_flags(&self) -> bool {
-        self.playing || self.transfer.is_some()
+    /// The half cycles after which playback or a memory transfer may next
+    /// change the status without a register access. It is never too late, and
+    /// it is exact for RAM playback that does not wrap around.
+    pub(super) fn half_cycles_until_status_change(&self) -> Option<u64> {
+        let transfer = self.transfer.map(|(remaining, _)| remaining);
+        let playback = if self.playing {
+            self.playback_until_change()
+        } else {
+            None
+        };
+        transfer.into_iter().chain(playback).min()
+    }
+
+    fn playback_until_change(&self) -> Option<u64> {
+        self.target?;
+        // Nibbles that can still be taken before the status may change.
+        let nibbles = match self.mode {
+            Mode::PlayRam if self.control & 0x10 != 0 => return None,
+            Mode::PlayRam => {
+                let bytes = if self.exhausted {
+                    0
+                } else if self.address <= self.stop
+                    && !(self.address..self.stop).contains(&self.limit)
+                {
+                    self.stop - self.address + 1
+                } else {
+                    1
+                };
+                2 * bytes as u64 + u64::from(self.low_nibble.is_some())
+            }
+            _ => 0,
+        };
+        // Each phase overflow takes a nibble; the one after the last ends it.
+        // DELTA-N is below the phase range, so a clock overflows at most once.
+        let phase = (nibbles + 1) * u64::from(PHASE_RANGE) - u64::from(self.phase);
+        let delta_n = NonZeroU64::new(u64::from(self.delta_n))?;
+        let clocks = phase.div_ceil(delta_n.get());
+        Some(clocks * BASE_PERIOD - self.base_phase)
     }
 
     pub(super) fn has_audio(&self) -> bool {
@@ -297,7 +334,6 @@ impl Adpcm {
         self.phase = 0;
         self.base_phase = 0;
         self.playing = true;
-        self.flags &= !EOS;
         self.target = self.next_sample();
     }
 

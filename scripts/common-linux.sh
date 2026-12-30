@@ -11,7 +11,6 @@
 #   arch          x64, arm64 or armhf
 #   target        the Rust target triple
 #   cargo_target  Cargo's --target option; empty for a native build
-#   release       the folder of the release executable
 #   runner        the command that runs an executable for the target
 #   version       pc88air's version
 #   name          distribution name: pc88air-<version>-linux-<arch>
@@ -33,14 +32,12 @@ fail() {
 [ $# -eq 0 ] || [ "$*" = armhf ] || fail 'the only argument is armhf; without it, the build is for this machine'
 cargo_target=()
 runner=()
-release=target/release
 if [ "${1:-}" = armhf ]; then
     arch=armhf
     target=armv7-unknown-linux-gnueabihf
     cargo_target=(--target "$target")
     runner=(qemu-arm-static)
     export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=qemu-arm-static
-    release="target/$target/release"
     command -v arm-linux-gnueabihf-g++ >/dev/null || fail 'the armhf cross compiler is required (g++-arm-linux-gnueabihf)'
     command -v qemu-arm-static >/dev/null || fail 'QEMU is required (qemu-user-static)'
     [ -e /proc/sys/fs/binfmt_misc/qemu-arm ] ||

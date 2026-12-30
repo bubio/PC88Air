@@ -49,9 +49,20 @@ impl Geometry {
         if self.skip_line { 2 } else { 1 }
     }
 
+    /// Bytes the DMA fetches for one text row: characters, then attributes.
+    pub fn bytes_per_row(self) -> usize {
+        usize::from(self.columns) + 2 * usize::from(self.attributes_per_row)
+    }
+
     /// Text rows the DMA fetches for one frame.
     pub const fn fetched_rows(self) -> u16 {
         (self.rows as u16).div_ceil(self.rows_per_fetch())
+    }
+
+    /// The most bytes the DMA fetches for one frame. As in Bubilator88Core,
+    /// the skip-line bit does not lower it.
+    pub fn bytes_per_frame(self) -> usize {
+        usize::from(self.rows) * self.bytes_per_row()
     }
 
     pub fn total_scanlines(self) -> u16 {
@@ -191,6 +202,15 @@ impl Crtc {
 
     pub const fn ticks_until_scanline(&self) -> u64 {
         self.line_ticks - self.ticks_in_scanline
+    }
+
+    /// A lower bound of the time until the next frame, unless the geometry
+    /// changes first.
+    pub fn min_ticks_until_frame(&self) -> u64 {
+        let lines = self.geometry.total_scanlines();
+        let more = u64::from(lines.saturating_sub(1).saturating_sub(self.scanline));
+        // Each line takes the quotient or one tick more.
+        self.ticks_until_scanline() + more * (self.frame_ticks / u64::from(lines))
     }
 
     pub const fn frame_ticks(&self) -> u64 {

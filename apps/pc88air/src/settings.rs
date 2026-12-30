@@ -95,18 +95,24 @@ pub struct Loaded {
     pub resume: Option<bool>,
     /// The CRT filter switch from the control panel.
     pub crt_filter: Option<bool>,
+    /// Whether the picture fills the window instead of a whole multiple.
+    pub fit_scaling: Option<bool>,
     pub warnings: Vec<String>,
 }
 
 /// Reads saved settings; a missing file means nothing was saved yet.
 pub fn load(path: &Path) -> Loaded {
+    read(path).unwrap_or_else(|error| Loaded {
+        warnings: vec![format!("could not read: {error}")],
+        ..Loaded::default()
+    })
+}
+
+fn read(path: &Path) -> io::Result<Loaded> {
     match fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Loaded::default(),
-        Err(error) => Loaded {
-            warnings: vec![format!("could not read: {error}")],
-            ..Loaded::default()
-        },
+        Ok(text) => Ok(parse(&text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Loaded::default()),
+        Err(error) => Err(error),
     }
 }
 
@@ -142,6 +148,14 @@ fn apply(loaded: &mut Loaded, key: &str, value: &str) -> bool {
         "crt_filter" => on_off(value)
             .map(|enabled| loaded.crt_filter = Some(enabled))
             .is_some(),
+        "scaling" => {
+            loaded.fit_scaling = match value {
+                "integer" => Some(false),
+                "fit" => Some(true),
+                _ => return false,
+            };
+            true
+        }
         "rom_directory" if !value.is_empty() => {
             loaded.rom_directory = Some(value.into());
             true
@@ -260,9 +274,15 @@ pub fn save_rom_directory(directory: &Path) -> Result<(), String> {
     save_rom_directory_to(&path, directory).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Rewrites the file with one change, keeping every other saved setting.
+/// Rewrites the file with one change, keeping every other saved setting. A file
+/// that cannot be read is left alone, since its settings would be lost.
 fn update(path: &Path, change: impl FnOnce(&mut Loaded)) -> io::Result<()> {
-    let mut saved = load(path);
+    let mut saved = read(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not read the saved settings: {error}"),
+        )
+    })?;
     change(&mut saved);
     let rom_directory = saved
         .rom_directory
@@ -293,6 +313,10 @@ fn update(path: &Path, change: impl FnOnce(&mut Loaded)) -> io::Result<()> {
             let value = if enabled { "on" } else { "off" };
             text.push_str(&format!("{key} = {value}\n"));
         }
+    }
+    if let Some(fit) = saved.fit_scaling {
+        let value = if fit { "fit" } else { "integer" };
+        text.push_str(&format!("scaling = {value}\n"));
     }
     fs::write(&temporary, text)?;
     fs::rename(&temporary, path)
@@ -334,6 +358,16 @@ pub fn save_resume(enabled: bool) -> Result<(), String> {
 pub fn save_crt_filter(enabled: bool) -> Result<(), String> {
     let path = path().ok_or("no settings location")?;
     update(&path, |saved| saved.crt_filter = Some(enabled))
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Saves the scaling choice.
+///
+/// # Errors
+/// Reports a missing settings location or a failed write.
+pub fn save_scaling(fit: bool) -> Result<(), String> {
+    let path = path().ok_or("no settings location")?;
+    update(&path, |saved| saved.fit_scaling = Some(fit))
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
@@ -385,6 +419,7 @@ mod tests {
                 volume,
                 resume: None,
                 crt_filter: None,
+                fit_scaling: None,
                 warnings: vec![]
             }
         );
@@ -396,6 +431,14 @@ mod tests {
         assert_eq!(loaded.boot, patch(None, None, Some(BootSource::Rom)));
         assert_eq!(loaded.volume, None);
         assert_eq!(loaded.warnings.len(), 3);
+    }
+
+    #[test]
+    fn scaling_accepts_only_its_two_names() {
+        assert_eq!(parse("scaling = integer").fit_scaling, Some(false));
+        assert_eq!(parse("scaling = fit").fit_scaling, Some(true));
+        let unknown = parse("scaling = 1.5");
+        assert_eq!((unknown.fit_scaling, unknown.warnings.len()), (None, 1));
     }
 
     #[test]
@@ -435,7 +478,7 @@ mod tests {
         let path = directory.join(FILE_NAME);
         let roms = directory.join("roms");
         fs::create_dir_all(&directory).unwrap();
-        fs::write(&path, "resume = off\ncrt_filter = on\n").unwrap();
+        fs::write(&path, "resume = off\ncrt_filter = on\nscaling = fit\n").unwrap();
         save_choice_to(&path, patch(None, Some(CpuClock::Mhz8), None)).unwrap();
         save_rom_directory_to(&path, &roms).unwrap();
         save_volume_to(&path, Volume::new(40).unwrap()).unwrap();
@@ -452,6 +495,7 @@ mod tests {
                 volume: Volume::new(40),
                 resume: Some(false),
                 crt_filter: Some(true),
+                fit_scaling: Some(true),
                 warnings: vec![]
             }
         );
@@ -510,5 +554,45 @@ mod tests {
     fn missing_file_loads_nothing() {
         let loaded = load(Path::new("/nonexistent/pc88air/settings.ini"));
         assert_eq!(loaded, Loaded::default());
+    }
+
+    #[test]
+    fn every_boot_choice_survives_the_file() {
+        for source in [BootSource::Auto, BootSource::Rom, BootSource::Disk] {
+            for size in [ExtRamSize::None, ExtRamSize::Kb128, ExtRamSize::Mb1] {
+                let boot = BootPatch {
+                    ext_ram: Some(size),
+                    ..patch(None, None, Some(source))
+                };
+                let loaded = parse(&render(boot, None, None));
+                assert_eq!((loaded.boot, loaded.warnings), (boot, vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_rom_directory_is_reported_and_ignored() {
+        let loaded = parse("rom_directory =\n");
+        assert_eq!(loaded.rom_directory, None);
+        assert_eq!(loaded.warnings, ["line 1: ignored \"rom_directory =\""]);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_and_never_overwritten() {
+        let directory =
+            std::env::temp_dir().join(format!("pc88air-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(FILE_NAME);
+        fs::write(&path, b"resume = on\n\xff").unwrap();
+        let loaded = load(&path);
+        let saved = save_volume_to(&path, Volume::new(40).unwrap());
+        let keys = read_or_create_key_config(&path, "a = space\n", true);
+        let kept = fs::read(&path).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].starts_with("could not read: "));
+        assert_eq!(saved.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(keys.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(kept, b"resume = on\n\xff");
     }
 }

@@ -13,6 +13,7 @@ use sdl3::render::{FPoint, FRect, WindowCanvas};
 use sdl3::video::Window;
 
 use crate::status::{BACKGROUND, StatusBar, TEXT};
+use crate::window::WindowOptions;
 
 /// Panel opacity; the guest screen shows through behind the menu.
 const PANEL_ALPHA: u8 = 216;
@@ -21,7 +22,7 @@ pub(crate) const CURSOR: Color = Color::RGB(255, 252, 240);
 
 /// Rows per drive: insert, image selection and eject.
 const DRIVE_ACTIONS: usize = 3;
-const ACTIONS: [&str; 15] = [
+const ACTIONS: [&str; 16] = [
     "Drive 1: Insert / Replace",
     "Drive 1: Select Image",
     "Drive 1: Eject",
@@ -34,6 +35,7 @@ const ACTIONS: [&str; 15] = [
     "Extended RAM",
     "Volume",
     "CRT Filter",
+    "Scaling",
     "Auto Resume",
     "Hot Reset",
     "Cold Reset",
@@ -41,6 +43,7 @@ const ACTIONS: [&str; 15] = [
 const PANEL_Y: i32 = 131;
 const ROW_HEIGHT: i32 = 13;
 const ROW_Y: i32 = PANEL_Y + 40;
+const MESSAGE_Y: i32 = 376;
 /// Column for setting values and connection details beside the actions.
 const VALUE_X: i32 = 252;
 const CPU_CLOCK: usize = 2 * DRIVE_ACTIONS;
@@ -49,9 +52,10 @@ const BOOT_SOURCE: usize = CPU_CLOCK + 2;
 const EXT_RAM: usize = CPU_CLOCK + 3;
 const VOLUME: usize = CPU_CLOCK + 4;
 const CRT_FILTER: usize = CPU_CLOCK + 5;
-const AUTO_RESUME: usize = CPU_CLOCK + 6;
-const HOT_RESET: usize = CPU_CLOCK + 7;
-const COLD_RESET: usize = CPU_CLOCK + 8;
+const SCALING: usize = CPU_CLOCK + 6;
+const AUTO_RESUME: usize = CPU_CLOCK + 7;
+const HOT_RESET: usize = CPU_CLOCK + 8;
+const COLD_RESET: usize = CPU_CLOCK + 9;
 /// Percentage points per key press or click on the Volume row.
 const VOLUME_STEP: i16 = 10;
 const KANJI: [&[u8]; 2] = [
@@ -119,26 +123,23 @@ pub(crate) struct Controls {
     /// The filter was switched; the screen must be filtered again from scratch.
     pub(crate) crt_changed: bool,
     crt_chosen: Option<fn(bool) -> Result<(), String>>,
+    /// Fill the window instead of stopping at a whole multiple.
+    pub(crate) fit_scaling: bool,
+    scaling_chosen: Option<fn(bool) -> Result<(), String>>,
 }
 
 impl Controls {
-    pub(crate) fn new(
-        boot_chosen: Option<fn(BootPatch) -> Result<(), String>>,
-        volume_chosen: Option<fn(Volume) -> Result<(), String>>,
-        auto_resume: bool,
-        resume_chosen: Option<fn(bool) -> Result<(), String>>,
-        secondary: bool,
-        crt_filter: bool,
-        crt_chosen: Option<fn(bool) -> Result<(), String>>,
-    ) -> Self {
+    pub(crate) fn new(options: &WindowOptions) -> Self {
         Self {
-            boot_chosen,
-            volume_chosen,
-            auto_resume,
-            resume_chosen,
-            secondary,
-            crt_filter,
-            crt_chosen,
+            boot_chosen: options.boot_chosen,
+            volume_chosen: options.volume_chosen,
+            auto_resume: options.auto_resume,
+            resume_chosen: options.resume_chosen,
+            secondary: options.secondary,
+            crt_filter: options.crt_filter,
+            crt_chosen: options.crt_chosen,
+            fit_scaling: options.fit_scaling,
+            scaling_chosen: options.scaling_chosen,
             ..Self::default()
         }
     }
@@ -370,6 +371,18 @@ impl Controls {
         self.change(runtime, failure.drive, failure.disk, true, failure.after);
     }
 
+    /// Whether holding `code` keeps acting. Only cursor movement does, so a held
+    /// key never repeats an action or a setting change.
+    pub(crate) fn repeats(&self, code: Scancode) -> bool {
+        match code {
+            Scancode::Up | Scancode::Down | Scancode::Tab => true,
+            Scancode::Left | Scancode::Right => {
+                matches!(self.selection, Some(Selection::Image(..)))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn key(&mut self, code: Scancode, window: &Window, runtime: &Runtime) {
         if let Some(Selection::Image(drive, path, images, index)) = &mut self.selection {
             match code {
@@ -402,7 +415,7 @@ impl Controls {
             Scancode::Right if self.cursor == VOLUME => self.step_volume(runtime, VOLUME_STEP),
             Scancode::Left | Scancode::Right
                 if (CPU_CLOCK..=EXT_RAM).contains(&self.cursor)
-                    || [CRT_FILTER, AUTO_RESUME].contains(&self.cursor) =>
+                    || [CRT_FILTER, SCALING, AUTO_RESUME].contains(&self.cursor) =>
             {
                 self.action(window, runtime)
             }
@@ -473,6 +486,10 @@ impl Controls {
         }
         if self.cursor == CRT_FILTER {
             self.toggle_crt_filter();
+            return;
+        }
+        if self.cursor == SCALING {
+            self.toggle_scaling();
             return;
         }
         if self.cursor == VOLUME {
@@ -569,6 +586,15 @@ impl Controls {
         self.message = self
             .crt_chosen
             .and_then(|save| save(self.crt_filter).err())
+            .map(|error| format!("Settings not saved: {error}"));
+    }
+
+    /// Like the CRT filter, switches at once even when it cannot be saved.
+    fn toggle_scaling(&mut self) {
+        self.fit_scaling = !self.fit_scaling;
+        self.message = self
+            .scaling_chosen
+            .and_then(|save| save(self.fit_scaling).err())
             .map(|error| format!("Settings not saved: {error}"));
     }
 
@@ -759,6 +785,12 @@ impl Controls {
             VALUE_X,
             ROW_Y + CRT_FILTER as i32 * ROW_HEIGHT,
         )?;
+        draw_text(
+            canvas,
+            if self.fit_scaling { "Fit" } else { "Integer" },
+            VALUE_X,
+            ROW_Y + SCALING as i32 * ROW_HEIGHT,
+        )?;
         let resume = match (self.resume_chosen, self.auto_resume) {
             (None, _) if self.secondary => "Off (Multiple instances)",
             (None, _) => "Unavailable",
@@ -794,7 +826,7 @@ impl Controls {
         }
         if let Some(message) = &self.message {
             let (encoded, _, _) = SHIFT_JIS.encode(message);
-            draw_label(canvas, &encoded, 10, 376)?;
+            draw_label(canvas, &encoded, 10, MESSAGE_Y)?;
         }
         Ok(())
     }
@@ -951,15 +983,11 @@ mod drop_tests {
 
     #[test]
     fn resume_changes_only_after_settings_are_saved() {
-        let mut controls = Controls::new(
-            None,
-            None,
-            true,
-            Some(|_| Err("write failed".into())),
-            false,
-            false,
-            None,
-        );
+        let mut controls = Controls::new(&WindowOptions {
+            auto_resume: true,
+            resume_chosen: Some(|_| Err("write failed".into())),
+            ..WindowOptions::default()
+        });
         controls.toggle_resume();
         assert!(controls.auto_resume);
         assert_eq!(controls.message.as_deref(), Some("write failed"));
@@ -970,16 +998,29 @@ mod drop_tests {
     }
 
     #[test]
-    fn crt_filter_switches_even_when_settings_are_not_saved() {
-        let mut controls = Controls::new(
-            None,
-            None,
-            false,
-            None,
-            false,
-            false,
-            Some(|_| Err("write failed".into())),
+    fn scaling_switches_even_when_settings_are_not_saved() {
+        let mut controls = Controls::new(&WindowOptions {
+            scaling_chosen: Some(|_| Err("write failed".into())),
+            ..WindowOptions::default()
+        });
+        controls.toggle_scaling();
+        assert_eq!(
+            (controls.fit_scaling, controls.message.as_deref()),
+            (true, Some("Settings not saved: write failed"))
         );
+    }
+
+    #[test]
+    fn the_last_row_stays_above_the_message() {
+        const { assert!(ROW_Y + ROW_HEIGHT * (ACTIONS.len() as i32 - 1) + 8 <= MESSAGE_Y) };
+    }
+
+    #[test]
+    fn crt_filter_switches_even_when_settings_are_not_saved() {
+        let mut controls = Controls::new(&WindowOptions {
+            crt_chosen: Some(|_| Err("write failed".into())),
+            ..WindowOptions::default()
+        });
         controls.toggle_crt_filter();
         assert_eq!(
             (
@@ -1117,5 +1158,20 @@ mod drop_tests {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn only_cursor_movement_repeats_while_a_key_is_held() {
+        let mut controls = Controls::default();
+        assert!(controls.repeats(Scancode::Up));
+        assert!(controls.repeats(Scancode::Down));
+        assert!(controls.repeats(Scancode::Tab));
+        assert!(!controls.repeats(Scancode::Return));
+        assert!(!controls.repeats(Scancode::Escape));
+
+        controls.cursor = CPU_CLOCK;
+        assert!(!controls.repeats(Scancode::Right));
+        controls.selection = Some(Selection::Image(Drive::One, PathBuf::new(), Vec::new(), 0));
+        assert!(controls.repeats(Scancode::Right));
     }
 }

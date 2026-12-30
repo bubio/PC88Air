@@ -147,25 +147,12 @@ impl Rtc {
     }
 
     /// Updates C0–C2, DATA IN, CLK and STB at the current guest tick.
+    ///
+    /// The levels are those written to the ports. As in Bubilator88Core, a
+    /// command runs when STB falls, before a clock edge of the same write.
     pub fn set_pins(&mut self, command: u8, data: bool, clock: bool, strobe: bool) {
         let command = command & 7;
-        if clock && !self.clock {
-            if self.mode == 1 {
-                // The width was fixed when the command was strobed; C0-C2 are
-                // free to change while the data is clocked.
-                if self.serial {
-                    // Serial input passes through the four-bit command register.
-                    self.calendar_shift =
-                        (self.calendar_shift >> 1) | (u64::from(self.command_shift & 1) << 47);
-                } else {
-                    let parallel =
-                        ((self.calendar_shift & PARALLEL_MASK) >> 1) | (u64::from(data) << 39);
-                    self.calendar_shift = (self.calendar_shift & !PARALLEL_MASK) | parallel;
-                }
-            }
-            self.command_shift = (self.command_shift >> 1) | (u8::from(data) << 3);
-        }
-        if strobe && !self.strobe {
+        if self.strobe && !strobe {
             self.serial = command == 7;
             self.mode = if self.serial {
                 self.command_shift
@@ -189,6 +176,22 @@ impl Rtc {
                 _ => {}
             }
         }
+        if clock && !self.clock {
+            if self.mode == 1 {
+                // The width was fixed when the command was strobed; C0-C2 are
+                // free to change while the data is clocked.
+                if self.serial {
+                    // Serial input passes through the four-bit command register.
+                    self.calendar_shift =
+                        (self.calendar_shift >> 1) | (u64::from(self.command_shift & 1) << 47);
+                } else {
+                    let parallel =
+                        ((self.calendar_shift & PARALLEL_MASK) >> 1) | (u64::from(data) << 39);
+                    self.calendar_shift = (self.calendar_shift & !PARALLEL_MASK) | parallel;
+                }
+            }
+            self.command_shift = (self.command_shift >> 1) | (u8::from(data) << 3);
+        }
         self.clock = clock;
         self.strobe = strobe;
     }
@@ -197,8 +200,26 @@ impl Rtc {
         if self.mode == 1 || self.mode == 2 {
             self.calendar_shift & 1 != 0
         } else {
-            self.subsecond >= self.ticks_per_second.get().div_ceil(2)
+            self.subsecond >= self.half_second()
         }
+    }
+
+    /// Ticks until time alone changes `data_out`, or `None` while only the
+    /// pins can change it.
+    pub fn ticks_until_data_out_change(&self) -> Option<u64> {
+        if self.mode == 1 || self.mode == 2 {
+            return None;
+        }
+        let edge = if self.data_out() {
+            self.ticks_per_second.get()
+        } else {
+            self.half_second()
+        };
+        Some(edge - self.subsecond)
+    }
+
+    fn half_second(&self) -> u64 {
+        self.ticks_per_second.get().div_ceil(2)
     }
 }
 

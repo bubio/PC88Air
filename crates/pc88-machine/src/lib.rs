@@ -1,5 +1,6 @@
 //! Host-independent PC-8801FA machine.
 
+mod additions;
 mod boot_rom;
 mod bus;
 mod compat_disk;
@@ -10,6 +11,7 @@ mod profile;
 mod scheduler;
 mod watch;
 
+pub use additions::Additions;
 pub use bus::DiskRoute;
 pub use media::{ContainerId, DiskMedia, ImageRef, MountStatus, MountedDisk};
 pub use output::{Frame, PCM_RATE_HZ, PcmBlock};
@@ -297,6 +299,20 @@ impl<M: Media> Machine<M> {
     pub fn text_dma_bytes(&self) -> &[u8] {
         &self.bus.text
     }
+    /// The state that a decoded machine lacks and `restore_additions` returns.
+    pub fn additions(&self) -> Additions {
+        self.bus.additions.0
+    }
+
+    /// Completes a decoded machine. A state of version 1 has no additions and
+    /// kept one background for both modes.
+    pub fn restore_additions(&mut self, additions: Option<Additions>) {
+        self.bus.additions.0 = additions.unwrap_or_else(|| Additions {
+            digital_background: self.bus.video.colors().1,
+            ..Additions::default()
+        });
+    }
+
     pub fn text_visible(&self) -> bool {
         self.bus.text_visible()
     }

@@ -20,6 +20,8 @@ pub(crate) struct CrtFilter {
     /// Glow before the vignette, quantized to 8 bits per channel like
     /// Bubilator88's RGBA8 persistence texture.
     persistence: Vec<[u8; 3]>,
+    /// The glow one frame later, by channel and present value.
+    faded: [[u8; 256]; 3],
     vignette: Vec<f32>,
     output: Vec<u32>,
 }
@@ -32,6 +34,8 @@ impl CrtFilter {
         Self {
             width,
             persistence: vec![[0; 3]; width * height],
+            faded: DECAY
+                .map(|decay| std::array::from_fn(|glow| unorm(glow as f32 / 255.0 * decay))),
             vignette,
             output: vec![0; width * height],
         }
@@ -54,29 +58,45 @@ impl CrtFilter {
             .zip(self.output.chunks_exact_mut(self.width));
         for (y, (((source, glow), vignette), output)) in rows.enumerate() {
             let gap = y % 2 == 1;
+            // Neighbouring pixels mostly share a color, so each run computes
+            // its light once.
+            let mut run = 0;
+            let mut lit = emitted(run, gap);
             for (((&pixel, glow), &vignette), output) in
                 source.iter().zip(glow).zip(vignette).zip(output)
             {
-                let [_, red, green, blue] = pixel.to_be_bytes();
-                let mut color = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
-                if gap {
-                    let luma = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
-                    let level = GAP_DARK + (GAP_BRIGHT - GAP_DARK) * luma;
-                    color = color.map(|channel| channel * level);
+                if pixel != run {
+                    run = pixel;
+                    lit = emitted(pixel, gap);
                 }
-                color = color.map(|channel| channel * GLOW);
-                color[2] *= BLUE;
-                let mut shown = [0u8; 3];
-                for channel in 0..3 {
-                    let decayed = f32::from(glow[channel]) / 255.0 * DECAY[channel];
-                    glow[channel] = unorm(color[channel].max(decayed));
-                    shown[channel] = unorm(f32::from(glow[channel]) / 255.0 * vignette);
+                for ((glow, lit), faded) in glow.iter_mut().zip(lit).zip(&self.faded) {
+                    *glow = lit.max(faded[usize::from(*glow)]);
                 }
-                *output = u32::from_be_bytes([0, shown[0], shown[1], shown[2]]);
+                // Only the corners are darkened.
+                let [red, green, blue] = if vignette == 1.0 {
+                    *glow
+                } else {
+                    glow.map(|channel| unorm(f32::from(channel) / 255.0 * vignette))
+                };
+                *output = u32::from_be_bytes([0, red, green, blue]);
             }
         }
         &self.output
     }
+}
+
+/// Light that a `0x00RRGGBB` pixel gives off, before afterglow and vignette.
+fn emitted(pixel: u32, gap: bool) -> [u8; 3] {
+    let [_, red, green, blue] = pixel.to_be_bytes();
+    let mut color = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
+    if gap {
+        let luma = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
+        let level = GAP_DARK + (GAP_BRIGHT - GAP_DARK) * luma;
+        color = color.map(|channel| channel * level);
+    }
+    color = color.map(|channel| channel * GLOW);
+    color[2] *= BLUE;
+    color.map(unorm)
 }
 
 /// Mild corner darkening, sampled at the texel center.
@@ -93,7 +113,10 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 
 /// Clamps to 0..=1 and rounds to 8 bits, as a GPU stores a unorm channel.
 fn unorm(value: f32) -> u8 {
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    let scaled = value.clamp(0.0, 1.0) * 255.0;
+    // Same result as `f32::round`, which is a library call on x86 without SSE4.1.
+    let whole = scaled as i32;
+    (whole + i32::from(scaled - whole as f32 >= 0.5)) as u8
 }
 
 #[cfg(test)]
@@ -105,6 +128,71 @@ mod tests {
 
     fn center(filter: &mut CrtFilter, frame: &[u32], row: usize) -> u32 {
         filter.apply(frame)[row * 4 + 2]
+    }
+
+    /// The filter written out per pixel, without its shortcuts.
+    fn reference(glow: &mut [[u8; 3]], pixels: &[u32], width: usize, height: usize) -> Vec<u32> {
+        let unorm = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut output = Vec::with_capacity(pixels.len());
+        for (index, (&pixel, glow)) in pixels.iter().zip(glow).enumerate() {
+            let (x, y) = (index % width, index / width);
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            let mut color = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
+            if y % 2 == 1 {
+                let luma = 0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2];
+                let level = GAP_DARK + (GAP_BRIGHT - GAP_DARK) * luma;
+                color = color.map(|channel| channel * level);
+            }
+            color = color.map(|channel| channel * GLOW);
+            color[2] *= BLUE;
+            let mut shown = [0; 3];
+            for channel in 0..3 {
+                let decayed = f32::from(glow[channel]) / 255.0 * DECAY[channel];
+                glow[channel] = unorm(color[channel].max(decayed));
+                shown[channel] =
+                    unorm(f32::from(glow[channel]) / 255.0 * vignette(x, y, width, height));
+            }
+            output.push(u32::from_be_bytes([0, shown[0], shown[1], shown[2]]));
+        }
+        output
+    }
+
+    #[test]
+    fn frames_match_the_filter_written_out_per_pixel() {
+        const SIZE: (usize, usize) = (160, 100);
+        let mut filter = CrtFilter::new(SIZE.0, SIZE.1);
+        let mut glow = vec![[0; 3]; SIZE.0 * SIZE.1];
+        let mut state = 1u32;
+        for frame in 0..24 {
+            let mut color = 0;
+            let pixels: Vec<u32> = (0..SIZE.0 * SIZE.1)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    match frame % 4 {
+                        0 => color = state & WHITE,
+                        // Runs of one color, as in most guest pictures.
+                        1 if state >> 29 == 0 => color = state & WHITE,
+                        1 => {}
+                        // Black frames leave only the afterglow.
+                        _ => color = 0,
+                    }
+                    color
+                })
+                .collect();
+            let expected = reference(&mut glow, &pixels, SIZE.0, SIZE.1);
+            assert!(filter.apply(&pixels) == expected, "frame {frame} differs");
+        }
+    }
+
+    #[test]
+    fn unorm_rounds_like_f32_round() {
+        // Every representable value from 0 to 1 is too many; step through them.
+        for bits in (0..=1.0f32.to_bits()).step_by(997) {
+            let value = f32::from_bits(bits);
+            assert_eq!(unorm(value), (value * 255.0).round() as u8, "{value}");
+        }
     }
 
     #[test]

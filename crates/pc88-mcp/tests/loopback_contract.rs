@@ -382,6 +382,28 @@ fn public_endpoint_rejects_requests_at_transport_boundaries_without_guest_change
     check_transport_boundaries(&endpoint);
 }
 
+/// The server drops connections unanswered until it has noticed that enough
+/// of the earlier ones are closed.
+fn wait_for_free_connection(endpoint: &Endpoint) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut answered = 0;
+    // Two at once: the probe itself may hold the slot that it just found.
+    while answered < 2 {
+        assert!(Instant::now() < deadline, "no connection became free");
+        let probes = [endpoint.connect(), endpoint.connect()];
+        answered = probes
+            .into_iter()
+            .filter_map(|mut socket| {
+                let request = endpoint.header("GET", "\r\n");
+                socket.write_all(request.as_bytes()).ok()?;
+                let mut byte = [0];
+                socket.read(&mut byte).ok().filter(|&count| count == 1)
+            })
+            .count();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn check_transport_boundaries(endpoint: &Endpoint) {
     let before = endpoint.status();
     assert_eq!(before["real_time"], false);
@@ -465,6 +487,7 @@ fn check_transport_boundaries(endpoint: &Endpoint) {
     for connection in open {
         let _ = connection.shutdown(Shutdown::Both);
     }
+    wait_for_free_connection(endpoint);
     assert_eq!(endpoint.status(), before);
 }
 

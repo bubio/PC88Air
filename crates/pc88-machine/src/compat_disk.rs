@@ -169,9 +169,6 @@ impl CompatDisk {
     }
 
     fn read_sectors(&mut self, media: &impl Media, unit: u8, track_no: u8, start: u8, count: u8) {
-        if unit < 2 && media.ready(unit) {
-            self.activity = Some(unit);
-        }
         self.read_buffer.clear();
         let data = self
             .track(unit, track_no)
@@ -199,17 +196,21 @@ impl CompatDisk {
             return false;
         };
         let (count, unit, track_no, start) = (*count, *unit, *track_no, *start);
-        if unit < 2 && media.ready(unit) {
+        // The lamp lights without a disk as well.
+        if unit < 2 {
             self.activity = Some(unit);
         }
         self.status = 0x81;
         let Some(track) = self.track(unit, track_no) else {
             return true;
         };
-        if !media.ready(unit) || media.write_protected(unit) {
+        if !media.ready(unit) {
             return true;
         }
         self.tracks[usize::from(unit)] = track_no;
+        if media.write_protected(unit) {
+            return true;
+        }
         let mut data = self.data.as_slice();
         for index in 0..count {
             let Some((slot, size)) = start.checked_add(index).and_then(|record| {
@@ -249,13 +250,13 @@ impl CompatDisk {
                 }
                 return self.finish_write(media);
             }
-            2 => self.read_sectors(
-                media,
-                self.params[1],
-                self.params[2],
-                self.params[3],
-                self.params[0],
-            ),
+            2 => {
+                let unit = self.params[1];
+                if unit < 2 {
+                    self.activity = Some(unit);
+                }
+                self.read_sectors(media, unit, self.params[2], self.params[3], self.params[0]);
+            }
             3 | 0x12 => self.response = std::mem::take(&mut self.read_buffer).into(),
             6 => self.response = [self.status].into(),
             7 => {

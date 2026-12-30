@@ -43,13 +43,6 @@ pub struct Dma {
 }
 
 impl Dma {
-    pub fn reset(&mut self) {
-        *self = Self {
-            sequence: self.sequence,
-            ..Self::default()
-        };
-    }
-
     pub fn write_port(&mut self, port: u8, value: u8) {
         if port == 0x68 {
             self.mode = value;
@@ -156,6 +149,24 @@ impl Dma {
     pub fn text_transfer_len(&self) -> Option<usize> {
         let count = self.text_count();
         (self.mode & TEXT_ENABLE != 0 && count != 0).then_some(usize::from(count) + 1)
+    }
+
+    /// The first address and the length of the block that text DMA reads,
+    /// which wraps around FFFFh.
+    pub fn text_block(&self) -> Option<(u16, usize)> {
+        let length = self.text_transfer_len()?;
+        Some((self.channels[TEXT_CHANNEL].address, length))
+    }
+
+    /// The addresses that text DMA has yet to read before its block ends.
+    pub fn remaining_text_addresses(&self) -> impl ExactSizeIterator<Item = u16> {
+        let end = if self.text_block_done {
+            0
+        } else {
+            self.text_transfer_len().unwrap_or(0)
+        };
+        let first = self.channels[TEXT_CHANNEL].address;
+        (usize::from(self.text_offset)..end).map(move |offset| first.wrapping_add(offset as u16))
     }
 
     fn register(port: u8) -> Option<(usize, bool)> {

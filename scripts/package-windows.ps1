@@ -5,8 +5,8 @@ Puts the folder from build-windows.ps1 and the bundled games into a ZIP and
 checks it.
 
 .DESCRIPTION
-Writes dist/pc88air-<version>-windows-x64.zip from
-dist/pc88air-<version>-windows-x64/. Nothing is rebuilt: the ZIP holds
+Writes dist/pc88air-<version>-windows-<arch>.zip from
+dist/pc88air-<version>-windows-<arch>/. Nothing is rebuilt: the ZIP holds
 the files that build-windows.ps1 made and checked, and the games in
 scripts/games.txt, inside a folder of the same name. The game ZIPs are
 downloaded once, kept in target/games and checked against their SHA-256.
@@ -14,17 +14,23 @@ downloaded once, kept in target/games and checked against their SHA-256.
 .EXAMPLE
 ./scripts/build-windows.ps1
 ./scripts/package-windows.ps1
+
+.EXAMPLE
+./scripts/build-windows.ps1 -Arch x86
+./scripts/package-windows.ps1 -Arch x86
 #>
 [CmdletBinding()]
-param()
+param(
+    [ValidateSet('x64', 'x86')] [string] $Arch = 'x64'
+)
 
-. (Join-Path $PSScriptRoot 'common-windows.ps1')
+. (Join-Path $PSScriptRoot 'common-windows.ps1') -Arch $Arch
 
 Push-Location -LiteralPath $Pc88Root
 try {
     $layout = Get-Pc88Layout
     if (-not (Test-Path -LiteralPath (Join-Path $layout.Folder 'pc88air.exe'))) {
-        throw "$($layout.Folder) was not found. Run ./scripts/build-windows.ps1 first."
+        throw "$($layout.Folder) was not found. Run ./scripts/build-windows.ps1 -Arch $Arch first."
     }
     # Exactly the distribution's files: no ROM, D88 or anything else slips in.
     $present = Get-ChildItem -LiteralPath $layout.Folder -Recurse -File |

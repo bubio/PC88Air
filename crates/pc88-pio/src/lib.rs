@@ -75,6 +75,26 @@ impl Pio {
             .unwrap_or(false)
     }
 
+    /// The value port C reads as. Only the peer's accesses and writes by this
+    /// side change it.
+    pub fn status(&self, side: Side) -> u8 {
+        let local = side as usize;
+        let mask = self.endpoints[local].input_mask[2];
+        (self.endpoints[local ^ 1].output[2].rotate_left(4) & mask)
+            | (self.endpoints[local].output[2] & !mask)
+    }
+
+    /// Whether the next read of port C is a `poll_boundary`.
+    pub fn at_poll_boundary(&self, side: Side) -> bool {
+        self.endpoints[side as usize].next_poll_boundary
+    }
+
+    /// Sets what `at_poll_boundary` returns, to take back reads of port C or
+    /// to count ones whose value came from `status`.
+    pub fn set_poll_boundary(&mut self, side: Side, next: bool) {
+        self.endpoints[side as usize].next_poll_boundary = next;
+    }
+
     /// Reads the local port and commits data and handshake effects.
     pub fn read(&mut self, side: Side, port: Port) -> Access {
         let local = side as usize;
@@ -107,9 +127,7 @@ impl Pio {
                 value
             }
             Port::C => {
-                let mask = endpoint.input_mask[2];
-                let value = (self.endpoints[peer].output[2].rotate_left(4) & mask)
-                    | (endpoint.output[2] & !mask);
+                let value = self.status(side);
                 poll_boundary = endpoint.next_poll_boundary;
                 self.endpoints[local].next_poll_boundary = !poll_boundary;
                 value

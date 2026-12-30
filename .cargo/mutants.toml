@@ -1,0 +1,28 @@
+# cargo-mutants settings, used by scripts/test-mutants.sh.
+
+profile = "mutants"
+# A mutant can allocate without end, and the test timeout is too slow to save
+# the machine from that. The tests need at most 140 MB each, so a process that
+# takes more than 1 GB is killed, which counts as a failed test. On Linux the
+# limit is on address space, which threads reserve more of.
+additional_cargo_args = [
+    "--locked",
+    "--config",
+    'target."cfg(target_os = \"macos\")".runner = ["/usr/sbin/taskpolicy", "-m", "1024"]',
+    "--config",
+    'target."cfg(target_os = \"linux\")".runner = ["prlimit", "--as=4294967296"]',
+]
+# Results go to target/mutants.out, which Git ignores.
+output = "target"
+
+# The automatic timeout comes from the mutated crate's own tests, which are
+# much faster than pc88-machine's. A short one reports missed mutants as
+# timeouts.
+minimum_test_timeout = 90
+
+# SDL windows and audio devices need a check by eye and ear.
+exclude_globs = ["crates/pc88-sdl/**"]
+
+# Registers are built from bits that do not overlap, where | and ^ are equal.
+# The | to & mutants remain.
+exclude_re = ['replace \| with \^']
