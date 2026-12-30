@@ -1169,3 +1169,67 @@ fn rows_below_the_end_of_the_display_have_no_text_or_attributes() {
     assert_eq!(cell(&frame, 0, 0), (0x41, WHITE));
     assert_eq!(cell(&frame, 0, 16), (0xff, WHITE));
 }
+
+#[test]
+fn a_transfer_longer_than_the_screen_goes_on_in_the_next_frame() {
+    // Two rows of characters without attributes fill the screen.
+    let machine = |bytes: u16| {
+        let mut machine = PLAIN.machine();
+        for (row, code) in (0..).zip(*b"ABCDE") {
+            machine.write_main_memory(0xf000 + 80 * row, code);
+        }
+        let [low, high] = (bytes - 1).to_le_bytes();
+        for (port, value) in [
+            (0x51, 0),
+            (0x50, 78),
+            (0x50, 1),
+            (0x50, 15),
+            (0x50, 0xe0),
+            (0x50, NO_ATTRIBUTES << 5),
+            (0x65, low),
+            (0x65, 0x80 | high),
+            (0x51, 0x20),
+        ] {
+            machine.write_main_port(port, value);
+        }
+        machine
+    };
+    for (bytes, screens) in [
+        (160, ["AB", "AB", "AB", "AB"]),
+        (320, ["AB", "CD", "AB", "CD"]),
+        // The last frame of a block gets what is left of it.
+        (400, ["AB", "CD", "E", "AB"]),
+    ] {
+        let mut machine = machine(bytes);
+        machine.run_frames(1, |_| {}).unwrap();
+        for expected in screens {
+            // The transfer for the next picture has begun.
+            let text = machine.screen_text().replace('\n', "");
+            assert_eq!(text, expected, "{bytes}");
+            machine.run_frames(1, |_| {}).unwrap();
+            let frame = machine.latest_frame().unwrap();
+            let shown = [0, 16].map(|line| cell(frame, 0, line).0);
+            let mut codes = expected.bytes();
+            assert_eq!(shown, [(); 2].map(|()| codes.next().unwrap_or(0)));
+        }
+    }
+}
+
+#[test]
+fn terminal_count_comes_only_in_the_frame_that_ends_the_block() {
+    // Twice the bytes of the screen, so that every other frame ends it.
+    let ports = [(0x65, (2 * 2200_u16 - 1) as u8), (0x65, 0x91)];
+    let mut machine = Text {
+        ports: &ports,
+        ..PLAIN
+    }
+    .machine();
+    let ended: Vec<_> = (0..6)
+        .map(|_| {
+            machine.run_frames(1, |_| {}).unwrap();
+            machine.read_main_port(0x68) & 4 != 0
+        })
+        .collect();
+    assert_eq!(ended.iter().filter(|&&ended| ended).count(), 2, "{ended:?}");
+    assert!(ended.windows(2).all(|pair| pair != [true, true]));
+}

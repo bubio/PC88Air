@@ -59,6 +59,12 @@ impl Geometry {
         (self.rows as u16).div_ceil(self.rows_per_fetch())
     }
 
+    /// The most bytes the DMA fetches for one frame. As in Bubilator88Core,
+    /// the skip-line bit does not lower it.
+    pub fn bytes_per_frame(self) -> usize {
+        usize::from(self.rows) * self.bytes_per_row()
+    }
+
     pub fn total_scanlines(self) -> u16 {
         (u16::from(self.rows) + u16::from(self.retrace_rows)) * u16::from(self.scanlines_per_row)
     }

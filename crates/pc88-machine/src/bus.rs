@@ -1122,14 +1122,14 @@ impl<M: Media> Bus<M> {
         // Standard-speed modes charge DMA bus time at each displayed row.
         if let Some(row) = text_row
             && self.basic.standard_speed_waits()
-            && let Some(length) = self.dma.text_transfer_len()
+            && self.dma.text_transfer_len().is_some()
         {
-            self.hold_bus_for_text_row(row, length)?;
+            self.hold_bus_for_text_row(row)?;
         }
         Ok(())
     }
 
-    fn hold_bus_for_text_row(&mut self, row: u8, length: usize) -> Result<(), ClockOverflow> {
+    fn hold_bus_for_text_row(&mut self, row: u8) -> Result<(), ClockOverflow> {
         let geometry = self.crtc.geometry();
         // Skip-line display rows after the first of a pair fetch nothing.
         let per_fetch = geometry.rows_per_fetch();
@@ -1139,9 +1139,9 @@ impl<M: Media> Bus<M> {
         let row = u16::from(row) / per_fetch;
         let stride = usize::from(geometry.columns) + 2 * usize::from(geometry.attributes_per_row);
         let bytes = if self.dma_next.is_some() {
-            length
+            self.text.len() + self.remaining_text().len()
         } else {
-            self.text.len().min(length)
+            self.text.len()
         };
         let row_bytes = bytes.saturating_sub(usize::from(row) * stride).min(stride);
         let fast = self.profile.main_cpu_clock == CpuClock::Mhz8;
@@ -1194,8 +1194,7 @@ impl<M: Media> Bus<M> {
         }
         let mut text = self.text.clone();
         text.extend(
-            self.dma
-                .remaining_text_addresses()
+            self.remaining_text()
                 .map(|address| self.read_text_dma(address)),
         );
         let end = (1..=text.len() / self.crtc.geometry().bytes_per_row().max(1)).find_map(|rows| {
@@ -1208,6 +1207,14 @@ impl<M: Media> Bus<M> {
         Cow::Owned(text)
     }
 
+    /// The addresses that the DMA has yet to read for this frame.
+    fn remaining_text(&self) -> impl ExactSizeIterator<Item = u16> {
+        let bytes = self.crtc.geometry().bytes_per_frame();
+        self.dma
+            .remaining_text_addresses()
+            .take(bytes.saturating_sub(self.text.len()))
+    }
+
     /// The special control character of the row that `text` has just completed:
     /// bit 1 ends the display below the row, bit 0 the transfer. It takes the
     /// place of an attribute, at a column that does not exist.
@@ -1215,7 +1222,7 @@ impl<M: Media> Bus<M> {
         let geometry = self.crtc.geometry();
         let stride = geometry.bytes_per_row();
         let row = text.len().checked_sub(1)? / stride;
-        if !text.len().is_multiple_of(stride) || row >= usize::from(geometry.fetched_rows()) {
+        if !text.len().is_multiple_of(stride) {
             return None;
         }
         text[row * stride + usize::from(geometry.columns)..]
@@ -1246,7 +1253,9 @@ impl<M: Media> Bus<M> {
                 let end = self.text.len() as u32;
                 self.additions.0.text_end.get_or_insert(end);
             }
-            if control & 1 != 0 {
+            // The CRTC asks for no more than its screen. Either way, the next
+            // frame goes on from here.
+            if control & 1 != 0 || self.text.len() >= self.crtc.geometry().bytes_per_frame() {
                 return;
             }
             let half_period = u64::from(transfer.cpu_wait_tstates())

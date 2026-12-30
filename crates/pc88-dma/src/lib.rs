@@ -159,7 +159,7 @@ impl Dma {
     }
 
     /// The addresses that text DMA has yet to read before its block ends.
-    pub fn remaining_text_addresses(&self) -> impl Iterator<Item = u16> {
+    pub fn remaining_text_addresses(&self) -> impl ExactSizeIterator<Item = u16> {
         let end = if self.text_block_done {
             0
         } else {
