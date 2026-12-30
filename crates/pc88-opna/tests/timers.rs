@@ -207,3 +207,27 @@ fn reads_return_ssg_registers_idle_ports_and_the_device_id() {
     write(&mut opn, Bank::Main, 0x10, 0x5a);
     assert_eq!(opn.read_data(Bank::Main), 0xff);
 }
+
+#[test]
+fn a_running_timer_takes_a_new_period_from_its_next_overflow() {
+    // Both a longer and a shorter period than the one in progress.
+    for (address, enable, tick) in [(0x24, 5, 4 * 72), (0x26, 10, 16 * 72)] {
+        for (first, second) in [(2, 5), (5, 2)] {
+            let mut opna = Opna::new(ClockRatio::new(1, NonZeroU64::MIN));
+            write(&mut opna, Bank::Main, address, (256 - first) as u8);
+            write(&mut opna, Bank::Main, 0x27, enable);
+            assert_eq!(opna.advance_ticks(tick), Ok(None));
+            write(&mut opna, Bank::Main, address, (256 - second) as u8);
+            assert_eq!(
+                opna.ticks_until_flag_change(),
+                Some((first - 1) * tick),
+                "{address:x} {first} {second}"
+            );
+            for period in [first - 1, second, second] {
+                assert_eq!(opna.advance_ticks(period * tick - 1), Ok(None));
+                assert_eq!(opna.advance_ticks(1), Ok(Some(IrqEdge::Asserted)));
+                write(&mut opna, Bank::Main, 0x27, enable | 0x30);
+            }
+        }
+    }
+}

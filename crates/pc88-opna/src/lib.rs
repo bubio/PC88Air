@@ -50,6 +50,8 @@ pub struct ClockOverflow;
 
 #[derive(bincode::Encode, bincode::Decode, Debug, Default)]
 struct Timer {
+    /// The period less the cycles until the overflow. As an `i64`, so it is
+    /// negative while the count of a longer, earlier period goes on.
     elapsed: u64,
     running: bool,
     flag: bool,
@@ -68,19 +70,27 @@ impl Timer {
         }
     }
 
+    fn remaining(&self, period: u64) -> u64 {
+        (period as i64).saturating_sub(self.elapsed as i64).max(0) as u64
+    }
+
+    fn set_remaining(&mut self, period: u64, remaining: u64) {
+        self.elapsed = period.wrapping_sub(remaining);
+    }
+
     fn advance(&mut self, cycles: u64, period: u64, unmasked: bool) -> bool {
         if !self.running || cycles == 0 {
             return false;
         }
-        let total = u128::from(self.elapsed) + u128::from(cycles);
-        if total < u128::from(period) {
-            self.elapsed = total as u64;
+        let remaining = self.remaining(period);
+        if cycles < remaining {
+            self.elapsed = self.elapsed.wrapping_add(cycles);
             return false;
         }
         if self.flag_enabled && unmasked {
             self.flag = true;
         }
-        self.elapsed = (total % u128::from(period)) as u64;
+        self.elapsed = (cycles - remaining) % period;
         true
     }
 }
@@ -184,10 +194,12 @@ impl Opna {
             };
             if let Some((fm, ssg)) = prescalers {
                 self.fm.retune(fm * 6);
-                for timer in &mut self.timers {
-                    timer.elapsed = timer.elapsed * fm / self.fm_prescaler;
-                }
+                let remaining = self.timers_remaining().map(|cycles| {
+                    // Round the count as X88000M does, in half cycles.
+                    (2 * cycles * fm / self.fm_prescaler).div_ceil(2)
+                });
                 self.fm_prescaler = fm;
+                self.set_timers_remaining(remaining);
                 self.ssg_prescaler = ssg;
             }
         }
@@ -232,7 +244,13 @@ impl Opna {
         if self.chip == SoundChip::Ym2203 && bank == Bank::Extended {
             return None;
         }
+        // A running timer takes a new period from its next overflow.
+        let remaining =
+            (bank == Bank::Main && matches!(address, 0x24..=0x26)).then(|| self.timers_remaining());
         self.register_banks[bank as usize][usize::from(address)] = value;
+        if let Some(remaining) = remaining {
+            self.set_timers_remaining(remaining);
+        }
         self.mark_fm_busy(address, if address < 0xa0 { 83 } else { 47 });
         if self.chip == SoundChip::Ym2203 && matches!(address, 0x22 | 0x29 | 0xb4..=0xb6) {
             return None;
@@ -448,7 +466,7 @@ impl Opna {
             .into_iter()
             .zip(&self.timers)
             .filter(|(_, timer)| timer.running)
-            .map(|(period, timer)| 2 * period.saturating_sub(timer.elapsed).max(1));
+            .map(|(period, timer)| 2 * timer.remaining(period).max(1));
         // ADPCM has already advanced through the half cycle in progress.
         let half = u64::from(AdpcmClock::half_cycle(self.clock_ratio));
         let adpcm = self.adpcm.half_cycles_until_status_change();
@@ -466,6 +484,21 @@ impl Opna {
                 .unwrap_or(u64::MAX)
                 .max(1),
         )
+    }
+
+    fn timers_remaining(&self) -> [u64; 2] {
+        let [a, b] = self.timer_periods();
+        [self.timers[0].remaining(a), self.timers[1].remaining(b)]
+    }
+
+    /// Keeps the counts of the running timers across a change of their periods.
+    fn set_timers_remaining(&mut self, remaining: [u64; 2]) {
+        let periods = self.timer_periods();
+        for ((timer, period), remaining) in self.timers.iter_mut().zip(periods).zip(remaining) {
+            if timer.running {
+                timer.set_remaining(period, remaining);
+            }
+        }
     }
 
     /// Timer A and timer B periods in reference cycles.
@@ -486,7 +519,7 @@ impl Opna {
         let registers = &self.register_banks[Bank::Main as usize];
         let csm = registers[0x27] & 0x80 != 0 && self.timers[0].running;
         while cycles > 0 {
-            let overflow = csm.then(|| period.saturating_sub(self.timers[0].elapsed).max(1));
+            let overflow = csm.then(|| self.timers[0].remaining(period).max(1));
             let release = self.fm.csm_deadline();
             let step = cycles
                 .min(overflow.unwrap_or(u64::MAX))

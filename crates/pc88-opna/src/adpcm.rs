@@ -334,7 +334,6 @@ impl Adpcm {
         self.phase = 0;
         self.base_phase = 0;
         self.playing = true;
-        self.flags &= !EOS;
         self.target = self.next_sample();
     }
 

@@ -587,3 +587,18 @@ fn an_empty_advance_keeps_the_sample_captured_before_a_volume_write() {
     ext(&mut opna, 11, 0);
     assert_eq!(stereo(&render(&mut opna, 1)), [[161, 0]]);
 }
+
+#[test]
+fn a_new_playback_keeps_the_eos_of_the_last_one() {
+    let mut opna = chip(1);
+    playback(&mut opna, 0xa0);
+    while opna.read_status(Bank::Extended) & 0x20 != 0 {
+        opna.advance_ticks(1_000).unwrap();
+    }
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x04);
+    ext(&mut opna, 0, 0);
+    ext(&mut opna, 0, 0xa0);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x24);
+    ext(&mut opna, 0x10, 0x80);
+    assert_eq!(opna.read_status(Bank::Extended) & 0x24, 0x20);
+}
