@@ -81,3 +81,26 @@ pub(crate) fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fnv1a_matches_its_published_values() {
+        for (text, hash) in [
+            ("", 0xcbf2_9ce4_8422_2325),
+            ("a", 0xaf63_dc4c_8601_ec8c),
+            ("foobar", 0x8594_4171_f739_67e8),
+        ] {
+            assert_eq!(fnv1a(text.bytes()), hash, "{text}");
+        }
+    }
+
+    #[test]
+    fn times_keep_microseconds_and_speeds_one_decimal() {
+        assert_eq!(millis(Duration::from_nanos(17_954_900)), 17.954);
+        assert_eq!(round(1234.56), 1234.6);
+        assert_eq!(round(99.94), 99.9);
+    }
+}

@@ -857,10 +857,118 @@ mod tests {
 
     #[test]
     fn wav_header_describes_48khz_stereo_pcm() {
-        let file = wav(&[[1, -1]]);
-        assert_eq!(&file[..4], b"RIFF");
-        assert_eq!(u32::from_le_bytes(file[24..28].try_into().unwrap()), 48_000);
-        assert_eq!(file.len(), 48);
-        assert_eq!(&file[44..], &[1, 0, 0xff, 0xff]);
+        let file = wav(&[[1, -1], [2, -2]]);
+        let long = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+        let short = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
+        assert_eq!((&file[..4], long(4)), (b"RIFF".as_slice(), 36 + 8));
+        assert_eq!((&file[8..16], long(16)), (b"WAVEfmt ".as_slice(), 16));
+        assert_eq!((short(20), short(22)), (1, 2));
+        assert_eq!((long(24), long(28)), (48_000, 192_000));
+        assert_eq!((short(32), short(34)), (4, 16));
+        assert_eq!((&file[36..40], long(40)), (b"data".as_slice(), 8));
+        assert_eq!(&file[44..], &[1, 0, 0xff, 0xff, 2, 0, 0xfe, 0xff]);
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            pixels: (0..640 * 400).collect(),
+            ..Session::new(
+                Default::default(),
+                pc88_app::SessionMode::Headless,
+                Default::default(),
+                Default::default(),
+            )
+            .observe_screen()
+            .value
+        }
+    }
+
+    #[test]
+    fn a_region_reads_its_own_pixels_row_by_row() {
+        let rect = Rect {
+            x: 638,
+            y: 398,
+            width: 2,
+            height: 2,
+        };
+        assert_eq!(rect.pixels(&frame()), [255_358, 255_359, 255_998, 255_999]);
+    }
+
+    #[test]
+    fn a_region_hash_covers_the_rgb_bytes_only() {
+        let mut frame = frame();
+        frame.pixels[0] = 0xff61_6263;
+        let pixel = Rect {
+            width: 1,
+            height: 1,
+            ..Rect::SCREEN
+        };
+        assert_eq!(
+            pixel.hash(&frame),
+            format!("{:016x}", fnv1a(b"abc".iter().copied()))
+        );
+    }
+
+    #[test]
+    fn a_region_must_lie_within_the_screen() {
+        let parse = |x: u64, y: u64, width: u64, height: u64| {
+            Rect::parse(Some(&json!({"x":x,"y":y,"width":width,"height":height})))
+                .map(|rect| rect.is_some())
+        };
+        for (x, y, width, height) in [(0, 0, 640, 400), (639, 399, 1, 1), (600, 390, 40, 10)] {
+            assert_eq!(parse(x, y, width, height), Ok(true), "{x},{y}");
+        }
+        for (x, y, width, height) in [
+            (0, 0, 0, 1),
+            (0, 0, 1, 0),
+            (640, 0, 1, 1),
+            (0, 400, 1, 1),
+            (600, 0, 41, 1),
+            (0, 390, 1, 11),
+        ] {
+            assert!(parse(x, y, width, height).is_err(), "{x},{y}");
+        }
+        assert!(matches!(Rect::parse(None), Ok(None)));
+        assert_eq!(
+            Rect::parse(Some(&json!({"left":1}))).err().unwrap(),
+            "Unknown region field left."
+        );
+        assert_eq!(
+            Rect::parse(Some(&json!({"x":-1}))).err().unwrap(),
+            "region.x must be a non-negative integer."
+        );
+    }
+
+    #[test]
+    fn the_audio_report_gives_levels_overall_per_second_and_per_channel() {
+        // Half scale on the left alone: the RMS over both channels is 3 dB below.
+        let mut samples = vec![[-16384, 0]; 48_000];
+        let one_second = audio_report(&samples, 3, 58);
+        assert_eq!(
+            one_second,
+            [
+                "Overall: peak -6.0 dBFS, RMS -9.0 dBFS.",
+                "Frames 3-58, 48000 stereo samples at 48000 Hz. Peak left -6.0 dBFS (16384), right silent (0).",
+            ]
+        );
+        samples.push([0, 8192]);
+        let longer = audio_report(&samples, 3, 59);
+        assert_eq!(longer[1], "Per second (RMS): -9.0 dBFS, -15.1 dBFS.");
+        assert!(longer[2].ends_with("right -12.0 dBFS (8192)."));
+        assert_eq!(
+            audio_report(&[], 0, 0)[0],
+            "Overall: peak silent, RMS silent."
+        );
+        assert_eq!(
+            audio_report(&[[0, i16::MIN]], 0, 1)[0],
+            "Overall: peak -0.0 dBFS, RMS -3.0 dBFS."
+        );
+    }
+
+    #[test]
+    fn levels_from_minus_100_dbfs_are_given_a_number() {
+        assert_eq!(Loudness::dbfs(1e-5), "-100.0 dBFS");
+        assert_eq!(Loudness::dbfs(0.9e-5), "silent");
+        assert_eq!(Loudness::dbfs(1.0), "0.0 dBFS");
     }
 }
