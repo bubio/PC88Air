@@ -102,13 +102,17 @@ pub struct Loaded {
 
 /// Reads saved settings; a missing file means nothing was saved yet.
 pub fn load(path: &Path) -> Loaded {
+    read(path).unwrap_or_else(|error| Loaded {
+        warnings: vec![format!("could not read: {error}")],
+        ..Loaded::default()
+    })
+}
+
+fn read(path: &Path) -> io::Result<Loaded> {
     match fs::read_to_string(path) {
-        Ok(text) => parse(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Loaded::default(),
-        Err(error) => Loaded {
-            warnings: vec![format!("could not read: {error}")],
-            ..Loaded::default()
-        },
+        Ok(text) => Ok(parse(&text)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Loaded::default()),
+        Err(error) => Err(error),
     }
 }
 
@@ -270,9 +274,15 @@ pub fn save_rom_directory(directory: &Path) -> Result<(), String> {
     save_rom_directory_to(&path, directory).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Rewrites the file with one change, keeping every other saved setting.
+/// Rewrites the file with one change, keeping every other saved setting. A file
+/// that cannot be read is left alone, since its settings would be lost.
 fn update(path: &Path, change: impl FnOnce(&mut Loaded)) -> io::Result<()> {
-    let mut saved = load(path);
+    let mut saved = read(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not read the saved settings: {error}"),
+        )
+    })?;
     change(&mut saved);
     let rom_directory = saved
         .rom_directory
@@ -568,18 +578,20 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_file_is_reported_instead_of_taken_as_missing() {
+    fn an_unreadable_file_is_reported_and_never_overwritten() {
         let directory =
             std::env::temp_dir().join(format!("pc88air-unreadable-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         let path = directory.join(FILE_NAME);
         fs::write(&path, b"resume = on\n\xff").unwrap();
         let loaded = load(&path);
+        let saved = save_volume_to(&path, Volume::new(40).unwrap());
         let keys = read_or_create_key_config(&path, "a = space\n", true);
         let kept = fs::read(&path).unwrap();
         fs::remove_dir_all(&directory).unwrap();
         assert_eq!(loaded.warnings.len(), 1);
         assert!(loaded.warnings[0].starts_with("could not read: "));
+        assert_eq!(saved.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(keys.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(kept, b"resume = on\n\xff");
     }
