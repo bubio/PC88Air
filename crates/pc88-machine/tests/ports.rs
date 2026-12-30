@@ -502,6 +502,7 @@ fn main_ram_at_power_on() -> Vec<u8> {
     ram[0xff00..0xffff].fill(0xff);
     ram[0xffff] = 0;
     ram[0xe6c0..0xe6c3].copy_from_slice(&[1, 0, 1]);
+    ram[0xeb07..0xeb09].fill(0xff);
     ram
 }
 

@@ -211,8 +211,12 @@ impl Video {
         true
     }
 
-    pub fn write_background(&mut self, value: u8) {
-        self.background = Rgb::digital(value);
+    /// Port 52h: blue, red and green are bits 4 to 6. In analog mode, the
+    /// background is set through port 54h instead.
+    pub fn write_background(&mut self, value: u8, analog: bool) {
+        if !analog {
+            self.background = Rgb::digital(value >> 4);
+        }
     }
 
     pub fn colors(&self) -> ([Rgb; 8], Rgb) {

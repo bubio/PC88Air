@@ -8,8 +8,8 @@ use pc88_machine::{
 const COLORS: [u32; 8] = [
     0x000000, 0x0000ff, 0xff0000, 0xff00ff, 0x00ff00, 0x00ffff, 0xffff00, 0xffffff,
 ];
-/// Port 52h: blue is bit 4 in Bubilator88Core, and still bit 0 here.
-const BLUE: u8 = 0x11;
+/// Port 52h: bits 4 to 6 are blue, red and green.
+const BLUE: u8 = 0x10;
 const WHITE: u32 = COLORS[7];
 /// Transparent attributes, monochrome or in color, and none at all.
 const MONO: u8 = 0;
@@ -668,7 +668,7 @@ fn reused_lines_match_redrawn_ones_after_random_changes() {
         (0x30, &[0, 1, 1, 2, 3]),
         (0x31, &[0x01, 0x08, 0x09, 0x18, 0x19, 0x19]),
         (0x32, &[0x00, 0x20]),
-        (0x52, &[0x00, 0x11, 0x77]),
+        (0x52, &[0x00, 0x10, 0x70]),
         (0x53, &[0x00, 0x01, 0x02, 0x0c]),
         (0x54, &[0x00, 0x07, 0x85]),
         (0x57, &[0x03, 0x05]),
@@ -801,4 +801,25 @@ fn skipped_lines_leave_a_gap_below_short_rows() {
         .map(|line| machine.text_glyph(0, line).unwrap())
         .collect();
     assert_eq!(read, expected);
+}
+
+#[test]
+fn port_52_sets_the_monochrome_background_from_bits_4_to_6_in_digital_mode() {
+    let background = |ports: &[(u16, u8)]| {
+        let ports = [&[(0x31, 0x09)], ports].concat();
+        let frame = Text {
+            ports: &ports,
+            ..PLAIN
+        }
+        .frame();
+        frame.pixels[0]
+    };
+    for (color, expected) in (0..8).zip(COLORS) {
+        assert_eq!(background(&[(0x52, color << 4)]), expected);
+        // The other bits have no effect.
+        assert_eq!(background(&[(0x52, color << 4 | 0x8f)]), expected);
+    }
+    // Analog mode takes it from port 54h with bit 7, and ignores port 52h.
+    let analog = [(0x32, 0x20), (0x54, 0x87), (0x54, 0xc0), (0x52, 0x70)];
+    assert_eq!(background(&analog), COLORS[1]);
 }

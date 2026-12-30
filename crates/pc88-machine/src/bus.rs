@@ -721,7 +721,7 @@ impl<M: Media> Bus<M> {
             0x47 => self.write_opna(Bank::Extended, value),
             0x50 => self.crtc.write_parameter(value),
             0x51 => self.crtc.write_command(value),
-            0x52 => self.video.write_background(value),
+            0x52 => self.video.write_background(value, self.port32 & 0x20 != 0),
             0x53 => self.layers = value,
             p @ 0x54..=0x5b => {
                 self.video
@@ -1283,6 +1283,9 @@ fn main_ram_at_power_on() -> Box<[u8]> {
     ram[0xff00..0xffff].fill(0xff);
     ram[0xffff] = 0;
     ram[0xe6c0..0xe6c3].copy_from_slice(&[1, 0, 1]);
+    // BASIC's stack base, which a disk boot leaves unset. テニスフリーク keeps a
+    // marker at FFFF over a RESET, and a stack from 0000 would overwrite it.
+    ram[0xeb07..0xeb09].fill(0xff);
     ram
 }
 
