@@ -959,3 +959,37 @@ fn the_background_of_port_52_is_for_monochrome_screens_only() {
         assert_eq!(frame.pixels[0], expected, "{port31:02X}");
     }
 }
+
+#[test]
+fn the_palette_changes_only_color_0_of_text_on_a_color_screen() {
+    let pairs: Vec<_> = (0..4)
+        .map(|color| (color, (color * 2) << 5 | 0x08))
+        .collect();
+    let digital: Vec<_> = (0x54..0x5c).map(|port| (port, 3)).collect();
+    let analog: Vec<_> = [(0x32, 0x20)]
+        .into_iter()
+        .chain((0x54..0x5c).flat_map(|port| [(port, 0x3f), (port, 0x40)]))
+        .collect();
+    for palette in [&digital, &analog] {
+        // Color graphics, and the same screen with them off.
+        for port31 in [0x19, 0x11] {
+            let ports = [&[(0x31, port31)], &palette[..]].concat();
+            let text = Text {
+                display_mode: COLOR,
+                rows: &[(b"GGGG", &pairs)],
+                ports: &ports,
+                ..PLAIN
+            };
+            let frame = text.frame();
+            // The first dot of G is clear and the second is set.
+            let colors = [0, 1, 2, 3].map(|column| frame.pixels[column * 8 + 1]);
+            let expected = [COLORS[3], COLORS[2], COLORS[4], COLORS[6]];
+            assert_eq!(colors, expected, "{port31:02X}");
+            let monochrome = Text { port30: 3, ..text }.frame();
+            assert_eq!(monochrome.pixels[1], WHITE);
+            // The graphics follow the palette.
+            let dot = if port31 == 0x19 { COLORS[3] } else { 0 };
+            assert_eq!(frame.pixels[0], dot);
+        }
+    }
+}

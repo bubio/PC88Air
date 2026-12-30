@@ -12,6 +12,15 @@ const HEIGHT: usize = 400;
 const DIGITAL_COLORS: [u32; 8] = [
     0x000000, 0x0000ff, 0xff0000, 0xff00ff, 0x00ff00, 0x00ffff, 0xffff00, 0xffffff,
 ];
+
+/// Beside color graphics, the palette changes only color 0 of the text, even
+/// in analog mode.
+fn text_colors(palette: [u32; 8]) -> [u32; 8] {
+    let mut colors = DIGITAL_COLORS;
+    colors[0] = palette[0];
+    colors
+}
+
 /// Each bit of a nibble doubled into a byte, most significant first.
 const DOUBLED_NIBBLE: [u8; 16] = {
     let mut table = [0; 16];
@@ -318,6 +327,9 @@ impl VideoOutput {
         } else {
             // Color graphics that are off leave black.
             background = 0;
+            if mode.is_none() {
+                palette = text_colors(palette);
+            }
         }
         let columns = usize::from(geometry.columns);
         let wide = bus.port30 & 1 == 0;
@@ -469,6 +481,11 @@ impl VideoOutput {
             return;
         }
         let font = bus.font();
+        let text_palette = if matches!(mode, Some(RasterMode::Color200 { .. })) {
+            text_colors(palette)
+        } else {
+            palette
+        };
         let pixels = &mut self.drawing.as_chunks_mut::<WIDTH>().0[y];
         let mut raster = [0; WIDTH / 8];
         let graphics =
@@ -530,7 +547,7 @@ impl VideoOutput {
             let ink = if mono && (reverse || color == 0) {
                 background
             } else {
-                palette[color]
+                text_palette[color]
             };
             for (index, pixel) in cell.iter_mut().enumerate() {
                 if bits & (0x80 >> index) != 0 {
