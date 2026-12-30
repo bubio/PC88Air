@@ -1,19 +1,22 @@
 //! CLI compatibility fixtures for QUASI88 b74475c.
 
+use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::slice;
 
-use pc88_app::storage::{MediaStorage, RomStorage};
+use pc88_app::storage::{
+    MediaLoad, MediaSource, MediaStorage, RomStorage, StorageError, WriteBack,
+};
 use pc88_app::{
     BasicMode, BootConfig, BootSource, CpuClock, ExtRamSize, Launch, ResolvedSource, SessionMode,
     SoundChip,
 };
 use pc88_storage::FsStorage;
-use pc88air::cli::parse_desktop;
+use pc88air::cli::{CliError, parse_desktop};
 use pc88air::open_headless;
 use serde_json::{Value, json};
 
@@ -527,4 +530,96 @@ fn explorer_drop_accepts_absolute_disk_paths_in_shell_order() {
     assert_eq!(pair[1].as_ref().unwrap().image_index, 0);
     let single = resolve(&[second.into()]);
     assert_eq!(single.map(|disk| disk.unwrap().image_index), [0, 1]);
+}
+
+fn parsed(args: &[&str]) -> Result<pc88air::cli::DesktopOptions, CliError> {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    parse_desktop(&args)
+}
+
+#[test]
+fn later_mode_and_ext_ram_options_replace_earlier_ones() {
+    let options = parsed(&["-n", "-v2"]).unwrap();
+    assert_eq!(options.explicit.basic_mode, Some(V2));
+    assert_eq!(options.config.basic_mode, V2);
+    for (cards, size) in [
+        ("0", ExtRamSize::None),
+        ("1", ExtRamSize::Kb128),
+        ("8", ExtRamSize::Mb1),
+    ] {
+        let options = parsed(&["-extram", cards]).unwrap();
+        assert_eq!(options.explicit.ext_ram, Some(size));
+        assert_eq!(options.config.ext_ram, size);
+    }
+    for args in [&["-extram"][..], &["-extram", "2"]] {
+        assert!(matches!(parsed(args), Err(CliError::InvalidExtRam(_))));
+    }
+}
+
+#[test]
+fn empty_and_option_like_arguments_are_not_taken_as_paths() {
+    for argument in ["", "-", "-game.d88"] {
+        assert!(matches!(
+            parsed(&[argument]),
+            Err(CliError::Unknown(value)) if value == argument
+        ));
+    }
+    for option in ["-romdir", "-diskdir"] {
+        for args in [&[option][..], &[option, ""], &[option, "-n"]] {
+            assert!(matches!(
+                parsed(args),
+                Err(CliError::MissingDirectory(name)) if name == option
+            ));
+        }
+    }
+}
+
+#[test]
+fn an_image_beyond_the_file_is_reported_with_the_number_given() {
+    let assets = Assets::new("range");
+    let error = parsed(&[MULTI, "5"])
+        .unwrap()
+        .resolve(&assets.root, &FsStorage)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with(": image 5 exceeds the 2 available images")
+    );
+    assert!(error.source().is_none());
+}
+
+/// Files of which those in one folder may not be read.
+struct Locked<'a>(&'a Path);
+
+impl MediaStorage for Locked<'_> {
+    fn read_media(&self, path: &Path) -> Result<MediaLoad, StorageError> {
+        if path.starts_with(self.0) {
+            return Err(StorageError::Io {
+                path: path.to_owned(),
+                source: ErrorKind::PermissionDenied.into(),
+            });
+        }
+        FsStorage.read_media(path)
+    }
+
+    fn write_back(&self, _: WriteBack<'_>) -> Result<MediaSource, StorageError> {
+        unreachable!("resolving only reads")
+    }
+}
+
+#[test]
+fn only_a_missing_file_in_the_disk_folder_falls_back_to_the_working_directory() {
+    let assets = Assets::new("fallback");
+    let storage = Locked(&assets.other);
+    let mut options = parsed(&[MULTI]).unwrap();
+    assert!(options.resolve(&assets.root, &storage).is_ok());
+    options.disk_directory = Some(assets.other.clone());
+    assert!(options.resolve(&assets.root, &FsStorage).is_ok());
+    let error = options.resolve(&assets.root, &storage).unwrap_err();
+    assert!(matches!(
+        &error,
+        CliError::Storage(StorageError::Io { path, .. }) if *path == assets.other.join(MULTI)
+    ));
+    assert_eq!(error.source().unwrap().to_string(), error.to_string());
 }

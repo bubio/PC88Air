@@ -545,4 +545,42 @@ mod tests {
         let loaded = load(Path::new("/nonexistent/pc88air/settings.ini"));
         assert_eq!(loaded, Loaded::default());
     }
+
+    #[test]
+    fn every_boot_choice_survives_the_file() {
+        for source in [BootSource::Auto, BootSource::Rom, BootSource::Disk] {
+            for size in [ExtRamSize::None, ExtRamSize::Kb128, ExtRamSize::Mb1] {
+                let boot = BootPatch {
+                    ext_ram: Some(size),
+                    ..patch(None, None, Some(source))
+                };
+                let loaded = parse(&render(boot, None, None));
+                assert_eq!((loaded.boot, loaded.warnings), (boot, vec![]));
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_rom_directory_is_reported_and_ignored() {
+        let loaded = parse("rom_directory =\n");
+        assert_eq!(loaded.rom_directory, None);
+        assert_eq!(loaded.warnings, ["line 1: ignored \"rom_directory =\""]);
+    }
+
+    #[test]
+    fn an_unreadable_file_is_reported_instead_of_taken_as_missing() {
+        let directory =
+            std::env::temp_dir().join(format!("pc88air-unreadable-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(FILE_NAME);
+        fs::write(&path, b"resume = on\n\xff").unwrap();
+        let loaded = load(&path);
+        let keys = read_or_create_key_config(&path, "a = space\n", true);
+        let kept = fs::read(&path).unwrap();
+        fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].starts_with("could not read: "));
+        assert_eq!(keys.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(kept, b"resume = on\n\xff");
+    }
 }
