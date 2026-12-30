@@ -3,6 +3,8 @@
 mod boot;
 mod command;
 mod debug;
+#[cfg(test)]
+mod fake;
 mod headless;
 mod launch;
 mod media;

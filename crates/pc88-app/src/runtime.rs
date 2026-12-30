@@ -735,3 +735,6 @@ fn publish_media_completions(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

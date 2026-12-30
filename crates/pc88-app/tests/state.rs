@@ -236,3 +236,42 @@ fn old_and_new_checkpoints_only_require_the_replacement_disk() {
         Err(StateError::Media(_))
     ));
 }
+
+/// A checkpoint file with a valid checksum around any compressed contents.
+fn checkpoint_of(raw: &[u8]) -> Vec<u8> {
+    use flate2::{Compression, write::ZlibEncoder};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(raw).unwrap();
+    let body = encoder.finish().unwrap();
+    let mut data = b"P88S\x01\0\0\0".to_vec();
+    data.extend(Sha256::digest(&body));
+    data.extend(body);
+    data
+}
+
+#[test]
+fn oversized_checkpoints_are_refused_before_they_are_decoded() {
+    use pc88_app::{BootConfig, MAX_STATE_BYTES, Session, SessionMode};
+    const MAX_CONTENTS: usize = 128 << 20;
+    let session = Session::new(
+        BootConfig::default(),
+        SessionMode::Headless,
+        Default::default(),
+        Default::default(),
+    );
+    let too_large = |data: &[u8]| match session.load_state(data, &FsStorage) {
+        Err(StateError::TooLarge) => true,
+        Err(StateError::Corrupt) => false,
+        other => panic!("{:?}", other.map(|session| session.snapshot())),
+    };
+    let file = vec![0; MAX_STATE_BYTES + 1];
+    assert!(too_large(&file));
+    assert!(!too_large(&file[1..]));
+    drop(file);
+    // A small file can still expand past the limit.
+    let contents = vec![0xff; MAX_CONTENTS + 1];
+    assert!(too_large(&checkpoint_of(&contents)));
+    assert!(!too_large(&checkpoint_of(&contents[1..])));
+}
