@@ -250,6 +250,7 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 | Boot Source | Auto／ROM／Diskを切り替える |
 | Extended RAM | 拡張RAMをNone／128 KB／1 MBで切り替える |
 | Volume | 音量を10%ずつ変える。すぐに反映される |
+| Audio Buffer | 音をためておく量を40 ms（既定）／100 ms／150 ms／200 msで切り替える。すぐに反映される（切り替えた直後に音が一瞬途切れる）。音が途切れるときに増やすと途切れにくくなるが、そのぶん音が遅れて聞こえる |
 | CRT Filter | ブラウン管風の表示（走査線のすき間、残光、四隅の減光）を切り替える。すぐに反映される。既定はOff。スクリーンショットとMCPの画面には掛からない |
 | Scaling | 画面の拡大方法を切り替える。すぐに反映される。Integer（既定）は整数倍だけで拡大する。Fitはウィンドウいっぱいまで拡大し、整数倍にならないときはドットの境目をなめらかにする。FitでCRT Filterを使うと、走査線に濃淡のむらが出ることがある。スクリーンショットとMCPの画面の大きさは変わらない |
 | Auto Resume | 終了時の自動保存と次回起動時の再開を切り替える。既定はOn |
@@ -260,10 +261,10 @@ PC88Air: missing required ROM N88.ROM in ["C:\\PC88", "C:\\PC88\\roms"]
 | --- | --- |
 | `↑`、`↓`、`Tab` | 項目を選ぶ。押し続けると連続して動き、端まで行くと反対の端に移る |
 | `Enter` | 選んだ項目を実行する |
-| `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Scaling、Auto Resumeの値を切り替える。Volumeでは音量を下げる・上げる |
+| `←`、`→` | CPU Clock、BASIC Mode、Boot Source、Extended RAM、CRT Filter、Scaling、Auto Resumeの値を切り替える。VolumeとAudio Bufferでは値を下げる・上げる |
 | `Esc` | パネルを閉じる |
 
-マウスで項目をクリックしても実行できます。Volumeでは、`Enter` とクリックで音量が10%上がり、100%の次は0%に戻ります。
+マウスで項目をクリックしても実行できます。Volumeでは、`Enter` とクリックで音量が10%上がり、100%の次は0%に戻ります。Audio Bufferも同じように増え、200 msの次は40 msに戻ります。
 
 - **イメージの選択**: 操作パネルから複数のイメージを収めたD88を開くと、イメージの一覧が表示されます。`↑`／`↓`（`←`／`→`）で選び、`Enter` で決定します。`Esc` で取りやめます。
 - **設定の変更**: CPU Clock、BASIC Mode、Boot Source、Extended RAMの変更は、次のリセット（Hot ResetかCold Reset）で反映されます。変更すると「現在値 -> 変更後の値 (at Reset)」と表示されます。Boot SourceがAutoのときは、リセットのたびにドライブ1のディスクの有無で起動元を選び直します。パネルで変えた値は記憶され、次回の起動でも使われます。
@@ -332,7 +333,7 @@ start =
 
 ## 設定の保存
 
-操作パネルで変えたCPUクロック・BASICモード・起動元・拡張RAM・音量・CRT Filter・Scaling・Auto Resumeと、設定画面または `-romdir` で指定したROMフォルダーを、次のファイルに保存します。
+操作パネルで変えたCPUクロック・BASICモード・起動元・拡張RAM・音量・Audio Buffer・CRT Filter・Scaling・Auto Resumeと、設定画面または `-romdir` で指定したROMフォルダーを、次のファイルに保存します。
 
 | OS | 場所 |
 | --- | --- |
@@ -346,6 +347,7 @@ start =
 # PC88Air settings
 rom_directory = C:\PC88\roms
 volume = 80
+audio_buffer = 40
 resume = on
 crt_filter = off
 scaling = integer
@@ -358,6 +360,7 @@ boot_source = auto
 | --- | --- |
 | `rom_directory` | ROMフォルダーの絶対パス |
 | `volume` | 音量。`0`〜`100` |
+| `audio_buffer` | 音をためておく量（ミリ秒）。`40`（既定）、`100`、`150`、`200` |
 | `resume` | 終了時の自動保存と起動時の再開。`on`（既定）または `off` |
 | `crt_filter` | ブラウン管風の表示。`on` または `off`（既定） |
 | `scaling` | 画面の拡大方法。`integer`（既定）または `fit` |
@@ -485,6 +488,11 @@ MCPクライアントの設定例（Windows）:
 - 外部の `2608_*.WAV` が読み込めない場合は、警告を表示してその音に内蔵サンプルを使います。
 - `--ym2203` を指定すると、YM2608にしかない音（リズム、ADPCM、FM 4〜6ch）は鳴りません。
 - 操作パネルのVolumeが0%になっていないか確かめてください。
+
+### 音が途切れる
+
+- 操作パネルのAudio Bufferを増やしてください。Raspberry Pi Zero 2のような遅い機種で効果があります。
+- CRT Filterをオフにしてください。
 
 ## 対応していないもの
 

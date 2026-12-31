@@ -12,8 +12,8 @@ use pc88_machine::{Frame, GUEST_HZ, Key, PcmBlock};
 
 use crate::storage::{MediaStorage, RomStorage};
 use crate::{
-    BootConfig, Drive, InitialDisk, MountStatus, Reset, Session, SessionMode, SessionSnapshot,
-    Volume,
+    AudioBuffer, BootConfig, Drive, InitialDisk, MountStatus, Reset, Session, SessionMode,
+    SessionSnapshot, Volume,
 };
 
 const MAX_REQUESTS: usize = 64;
@@ -126,6 +126,8 @@ pub enum RuntimeRequest {
     Reset(Reset),
     StageBoot(BootConfig),
     SetVolume(Volume),
+    /// Also sets how far a late session catches up.
+    SetAudioBuffer(AudioBuffer),
     InspectMedia {
         path: PathBuf,
         reply: SyncSender<Result<Vec<MediaImage>, String>>,
@@ -158,6 +160,8 @@ pub enum AudioUpdate {
     Flush,
     /// The session's playback level, sent at start and after each change.
     Volume(Volume),
+    /// A new queue length; [`AudioBuffer::default`] applies until the first one.
+    Buffer(AudioBuffer),
 }
 
 #[derive(Debug)]
@@ -411,6 +415,7 @@ fn run_owner<S: RomStorage + MediaStorage>(
     let mut listening = automation.connection().is_some();
     let mut volume = session.volume();
     audio(AudioUpdate::Volume(volume));
+    let mut audio_buffer = AudioBuffer::default();
     let mut media_saved = false;
     let error = loop {
         let now = Instant::now();
@@ -484,6 +489,10 @@ fn run_owner<S: RomStorage + MediaStorage>(
                         if let Err(error) = session.set_volume(volume) {
                             diagnostic = Some(error.to_string());
                         }
+                    }
+                    RuntimeRequest::SetAudioBuffer(buffer) => {
+                        audio_buffer = buffer;
+                        audio(AudioUpdate::Buffer(buffer));
                     }
                     RuntimeRequest::InspectMedia { path, reply } => {
                         let outcome = storage
@@ -687,8 +696,7 @@ fn run_owner<S: RomStorage + MediaStorage>(
                     &mut media_replies,
                     &interrupt,
                 );
-                // Limit catch-up work after a long host stall.
-                due = (due + cadence).max(started.checked_sub(cadence).unwrap_or(started));
+                due = next_due(due, started, cadence, audio_buffer.catch_up_frames());
             }
             Err(RecvTimeoutError::Disconnected) => break None,
         }
@@ -703,6 +711,13 @@ fn run_owner<S: RomStorage + MediaStorage>(
         error,
         media_saved,
     }
+}
+
+/// When the frame after the one that `started` is due. Limits the catch-up work
+/// after a long host stall to `catch_up` frames.
+fn next_due(due: Instant, started: Instant, cadence: Duration, catch_up: u32) -> Instant {
+    let earliest = started.checked_sub(cadence * catch_up).unwrap_or(started);
+    (due + cadence).max(earliest)
 }
 
 /// Passes a level changed by any request or MCP call on to the audio output.

@@ -1,13 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use pc88_app::{AudioUpdate, GuestTick, Volume};
+use pc88_app::{AudioBuffer, AudioUpdate, GuestTick, Volume};
 use sdl3::AudioSubsystem;
 use sdl3::audio::{AudioCallback, AudioFormatNum, AudioSpec, AudioStream, AudioStreamWithCallback};
-
-const CAPACITY: usize = 4096;
-// At 48 kHz, wait for three guest blocks to cover a delayed wakeup.
-const PLAYBACK_START_FRAMES: usize = 1920;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AudioMetrics {
@@ -29,6 +25,27 @@ struct Fifo {
     error: Option<String>,
     /// Applied as samples leave the queue, so a change is heard at once.
     volume: Volume,
+    buffer: AudioBuffer,
+}
+
+impl Fifo {
+    /// Queued before playback starts, so that a late guest is not heard.
+    fn start_frames(&self) -> usize {
+        self.buffer.millis() as usize * 48
+    }
+
+    /// Leaves room for guest blocks that arrive while the queue is at its
+    /// playing level.
+    fn capacity(&self) -> usize {
+        self.start_frames() + 2176
+    }
+
+    fn flush(&mut self) {
+        self.stats.discarded += self.frames.len() as u64;
+        self.frames.clear();
+        self.flush = self.flush.wrapping_add(1);
+        self.active = false;
+    }
 }
 
 impl Default for Fifo {
@@ -41,6 +58,7 @@ impl Default for Fifo {
             active: false,
             error: None,
             volume: Volume::FULL,
+            buffer: AudioBuffer::default(),
         }
     }
 }
@@ -61,15 +79,18 @@ impl AudioQueue {
         let mut fifo = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match update {
             AudioUpdate::Volume(volume) => fifo.volume = volume,
-            AudioUpdate::Flush => {
-                fifo.stats.discarded += fifo.frames.len() as u64;
-                fifo.frames.clear();
-                fifo.flush = fifo.flush.wrapping_add(1);
-                fifo.active = false;
+            AudioUpdate::Buffer(buffer) => {
+                // Playback starts over once the new amount is queued.
+                if buffer != fifo.buffer {
+                    fifo.buffer = buffer;
+                    fifo.flush();
+                }
             }
+            AudioUpdate::Flush => fifo.flush(),
             AudioUpdate::Samples(block) => {
                 fifo.stats.last_block_start = Some(block.start_tick);
-                let overflow = (fifo.frames.len() + block.samples.len()).saturating_sub(CAPACITY);
+                let overflow =
+                    (fifo.frames.len() + block.samples.len()).saturating_sub(fifo.capacity());
                 if overflow != 0 {
                     fifo.stats.overrun_events += 1;
                     fifo.stats.discarded += overflow as u64;
@@ -128,7 +149,7 @@ impl Playback {
         let flush = self.flush != fifo.flush;
         self.flush = fifo.flush;
         // Prime the queue before draining the first guest frame after a flush.
-        let start_frames = frames.clamp(PLAYBACK_START_FRAMES, CAPACITY);
+        let start_frames = frames.clamp(fifo.start_frames(), fifo.capacity());
         fifo.active |= fifo.frames.len() >= start_frames;
         let count = if fifo.active {
             frames.min(fifo.frames.len())
@@ -181,6 +202,10 @@ mod tests {
     use super::*;
     use pc88_app::PcmBlock;
 
+    /// The default 40 ms at 48 kHz, and the room above it.
+    const PLAYBACK_START_FRAMES: usize = 1920;
+    const CAPACITY: usize = 4096;
+
     #[test]
     fn playback_primes_three_guest_frames_and_covers_a_delayed_wakeup() {
         let queue = AudioQueue::default();
@@ -221,6 +246,69 @@ mod tests {
             queue.push(AudioUpdate::Flush);
             assert!(playback.fill(960));
         }
+    }
+
+    fn push(queue: &AudioQueue, frames: usize) {
+        queue.push(AudioUpdate::Samples(PcmBlock {
+            start_tick: GuestTick::new(10),
+            samples: vec![[1, 1]; frames],
+        }));
+    }
+
+    fn playback(queue: &AudioQueue) -> Playback {
+        Playback {
+            queue: queue.clone(),
+            flush: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn each_buffer_covers_a_guest_that_falls_behind_by_its_length() {
+        for buffer in AudioBuffer::ALL {
+            let queue = AudioQueue::default();
+            let mut playback = playback(&queue);
+            queue.push(AudioUpdate::Buffer(buffer));
+            let millis = buffer.millis() as usize;
+            push(&queue, millis * 48 - 1);
+            playback.fill(48);
+            assert_eq!(queue.metrics().supplied, 0, "{buffer:?}");
+            push(&queue, 1);
+            for _ in 0..millis {
+                playback.fill(48);
+            }
+            // The guest catches up without losing any of its sound.
+            push(&queue, millis * 48);
+            let stats = queue.metrics();
+            assert_eq!(
+                (stats.underrun_frames, stats.discarded),
+                (0, 0),
+                "{buffer:?}"
+            );
+            playback.fill(millis * 48 + 1);
+            assert_eq!(queue.metrics().underrun_frames, 1, "{buffer:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_different_buffer_restarts_playback() {
+        let queue = AudioQueue::default();
+        let mut playback = playback(&queue);
+        push(&queue, PLAYBACK_START_FRAMES);
+        queue.push(AudioUpdate::Buffer(AudioBuffer::Ms40));
+        assert!(!playback.fill(48));
+        assert_eq!(queue.metrics().supplied, 48);
+        queue.push(AudioUpdate::Buffer(AudioBuffer::Ms100));
+        assert_eq!(
+            queue.metrics().discarded,
+            (PLAYBACK_START_FRAMES - 48) as u64
+        );
+        push(&queue, 4799);
+        assert!(playback.fill(48));
+        push(&queue, 1);
+        assert_eq!(queue.metrics().supplied, 48);
+        assert!(!playback.fill(48));
+        assert_eq!(queue.metrics().supplied, 96);
     }
 
     #[test]

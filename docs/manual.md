@@ -250,6 +250,7 @@ Open it with `Ctrl+F11` or the button at the right end of the status bar. While 
 | Boot Source | Switch between Auto, ROM and Disk |
 | Extended RAM | Switch between None, 128 KB and 1 MB |
 | Volume | Change the volume in steps of 10%. Takes effect at once |
+| Audio Buffer | Choose how much sound is queued before it plays: 40 ms (default), 100 ms, 150 ms or 200 ms. Takes effect at once, after a short gap in the sound. A larger value helps when the sound breaks up, but delays the sound by as much |
 | CRT Filter | Turn the CRT look (gaps between scan lines, afterglow, darker corners) on or off. Takes effect at once. The default is Off. Does not apply to screenshots or the MCP screen |
 | Scaling | Choose how the picture is enlarged. Takes effect at once. Integer (default) enlarges by whole numbers only. Fit fills the window, and smooths the edges of the dots when the scale is not a whole number. The CRT Filter may show uneven scan lines with Fit. The size of screenshots and the MCP screen does not change |
 | Auto Resume | Turn saving at exit and resuming at the next start on or off. The default is On |
@@ -260,10 +261,10 @@ Open it with `Ctrl+F11` or the button at the right end of the status bar. While 
 | --- | --- |
 | `↑`, `↓`, `Tab` | Choose an item. Hold to keep moving; past one end, it goes to the other |
 | `Enter` | Carry out the chosen item |
-| `←`, `→` | Switch the value of CPU Clock, BASIC Mode, Boot Source, Extended RAM, CRT Filter, Scaling or Auto Resume. For Volume, turn it down or up |
+| `←`, `→` | Switch the value of CPU Clock, BASIC Mode, Boot Source, Extended RAM, CRT Filter, Scaling or Auto Resume. For Volume and Audio Buffer, turn the value down or up |
 | `Esc` | Close the panel |
 
-You can also click an item. For Volume, `Enter` and a click raise it by 10%, and 100% goes back to 0%.
+You can also click an item. For Volume, `Enter` and a click raise it by 10%, and 100% goes back to 0%. Audio Buffer goes up in the same way, and 200 ms goes back to 40 ms.
 
 - **Choosing an image**: when you open a D88 with several images from the control panel, a list of them appears. Choose with `↑`/`↓` (or `←`/`→`) and press `Enter`. `Esc` cancels.
 - **Changing settings**: changes to CPU Clock, BASIC Mode, Boot Source and Extended RAM take effect at the next reset (Hot Reset or Cold Reset). Until then the item shows "current value -> new value (at Reset)". With Boot Source on Auto, every reset chooses again where to start from, depending on whether drive 1 has a disk. Values changed in the panel are remembered and used at the next start.
@@ -332,7 +333,7 @@ What a game writes to a disk is saved in the original D88 file. Changes are writ
 
 ## Saved settings
 
-The CPU clock, BASIC mode, boot source, extended RAM, volume, CRT Filter, Scaling and Auto Resume set in the control panel, and the ROM folder given in ROM Setup or with `-romdir`, are saved in this file:
+The CPU clock, BASIC mode, boot source, extended RAM, volume, Audio Buffer, CRT Filter, Scaling and Auto Resume set in the control panel, and the ROM folder given in ROM Setup or with `-romdir`, are saved in this file:
 
 | OS | Location |
 | --- | --- |
@@ -346,6 +347,7 @@ To use another place, set the environment variable `PC88AIR_SETTINGS` to the pat
 # PC88Air settings
 rom_directory = C:\PC88\roms
 volume = 80
+audio_buffer = 40
 resume = on
 crt_filter = off
 scaling = integer
@@ -358,6 +360,7 @@ boot_source = auto
 | --- | --- |
 | `rom_directory` | Absolute path of the ROM folder |
 | `volume` | Volume, `0` to `100` |
+| `audio_buffer` | Sound queued before it plays, in milliseconds: `40` (default), `100`, `150` or `200` |
 | `resume` | Saving at exit and resuming at start: `on` (default) or `off` |
 | `crt_filter` | CRT look: `on` or `off` (default) |
 | `scaling` | How the picture is enlarged: `integer` (default) or `fit` |
@@ -485,6 +488,11 @@ Started with a window and `--mcp-listen`, PC88Air listens at `http://127.0.0.1:1
 - If a `2608_*.WAV` of yours cannot be read, PC88Air shows a warning and uses the built-in sample for that sound.
 - With `--ym2203`, the sounds that only the YM2608 has (rhythm, ADPCM and FM channels 4 to 6) are silent.
 - Check that Volume in the control panel is not 0%.
+
+### The sound breaks up
+
+- Raise Audio Buffer in the control panel. This helps on slow computers such as the Raspberry Pi Zero 2.
+- Turn CRT Filter off.
 
 ## Not supported
 

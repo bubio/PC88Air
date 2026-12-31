@@ -210,6 +210,7 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
     }
     // The control panel's last choice holds until `--volume` overrides it for a run.
     let volume = options.volume.or(saved.volume).unwrap_or(Volume::DEFAULT);
+    let audio_buffer = saved.audio_buffer.unwrap_or_default();
     let resume = saved.resume.unwrap_or(true);
     let crt_filter = saved.crt_filter.unwrap_or(false);
     let fit_scaling = saved.fit_scaling.unwrap_or(false);
@@ -299,6 +300,8 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
             input_ready: Some(|| startup_stamp("input_ready")),
             boot_chosen: writable.then_some(settings::save_choice),
             volume_chosen: writable.then_some(settings::save_volume),
+            audio_buffer,
+            buffer_chosen: writable.then_some(settings::save_audio_buffer),
             auto_resume: writable && resume,
             secondary,
             resume_chosen: slot.is_some().then_some(settings::save_resume),

@@ -198,6 +198,54 @@ fn mounted(runtime: &Runtime, drive: Drive) -> Option<PathBuf> {
         .and_then(|disk| disk.path.clone())
 }
 
+/// Each frame is due when the last one ends, except that a session later than
+/// `catch_up` frames gives up the rest.
+fn assert_schedule(frames: &[Timing], catch_up: u32) {
+    for pair in frames.windows(2) {
+        let cadence = pair[0].deadline - pair[0].scheduled;
+        assert_eq!(
+            pair[1].scheduled,
+            pair[0].deadline.max(pair[0].started - cadence * catch_up)
+        );
+    }
+}
+
+#[test]
+fn a_longer_audio_buffer_lets_a_late_session_catch_up_further() {
+    let storage = FakeStorage::with_disks(&[]);
+    let session = storage.open(SessionMode::Paused, [None, None]);
+    let host = Host::start_with(session, &storage, Ok(()), |id| {
+        if id == 3 {
+            thread::sleep(Duration::from_millis(80));
+        }
+    });
+    host.apply(RuntimeRequest::SetAudioBuffer(AudioBuffer::Ms200));
+    host.apply(RuntimeRequest::TogglePause);
+    let frames: Vec<_> = (0..8)
+        .map(|_| host.frames.recv_timeout(PATIENCE).unwrap())
+        .collect();
+    assert_schedule(&frames, 10);
+    let events = host.audio_events();
+    let buffer = format!("{:?}", AudioUpdate::Buffer(AudioBuffer::Ms200));
+    assert!(events.contains(&buffer), "{events:?}");
+}
+
+#[test]
+fn catching_up_stops_at_the_limit() {
+    let ms = Duration::from_millis;
+    let due = Instant::now();
+    let next = |late, catch_up| next_due(due, due + ms(late), ms(18), catch_up) - due;
+    assert_eq!(next(36, 1), ms(18));
+    assert_eq!(next(50, 1), ms(32));
+    assert_eq!(next(90, 4), ms(18));
+    assert_eq!(next(100, 4), ms(28));
+    // The limit never reaches past the sound that is queued.
+    assert_eq!(
+        AudioBuffer::ALL.map(AudioBuffer::catch_up_frames),
+        [1, 4, 7, 10]
+    );
+}
+
 #[test]
 fn a_running_session_publishes_each_frame_on_the_guest_schedule() {
     let storage = FakeStorage::with_disks(&[]);
@@ -218,13 +266,7 @@ fn a_running_session_publishes_each_frame_on_the_guest_schedule() {
         let rate = 1.0 / (frame.deadline - frame.scheduled).as_secs_f64();
         assert!((50.0..65.0).contains(&rate), "{rate} Hz");
     }
-    for pair in frames.windows(2) {
-        let cadence = pair[0].deadline - pair[0].scheduled;
-        assert_eq!(
-            pair[1].scheduled,
-            pair[0].deadline.max(pair[0].started - cadence)
-        );
-    }
+    assert_schedule(&frames, 1);
     // The owner wakes for the frames, not only for its periodic saves.
     let prompt = frames
         .iter()

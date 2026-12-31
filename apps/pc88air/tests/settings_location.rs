@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use pc88_app::{BootPatch, CpuClock, Volume};
+use pc88_app::{AudioBuffer, BootPatch, CpuClock, Volume};
 use pc88air::settings;
 
 const FOLDER: &str = if cfg!(windows) {
@@ -44,6 +44,7 @@ fn print_path() {
 fn save_everything() {
     settings::save_rom_directory(Path::new("roms")).unwrap();
     settings::save_volume(Volume::new(40).unwrap()).unwrap();
+    settings::save_audio_buffer(AudioBuffer::Ms100).unwrap();
     settings::save_resume(false).unwrap();
     settings::save_crt_filter(true).unwrap();
     settings::save_scaling(true).unwrap();
@@ -109,6 +110,7 @@ fn each_choice_of_the_control_panel_reaches_the_file() {
             },
             rom_directory: Some("roms".into()),
             volume: Volume::new(40),
+            audio_buffer: Some(AudioBuffer::Ms100),
             resume: Some(false),
             crt_filter: Some(true),
             fit_scaling: Some(true),

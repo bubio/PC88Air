@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use pc88_app::storage::{MediaStorage, RomStorage};
 use pc88_app::{
-    BootPatch, HostedSession, PublishedFrame, Reset, Runtime, RuntimeAutomation, RuntimeRequest,
-    Session, Volume,
+    AudioBuffer, BootPatch, HostedSession, PublishedFrame, Reset, Runtime, RuntimeAutomation,
+    RuntimeRequest, Session, Volume,
 };
 use sdl3::EventPump;
 use sdl3::GamepadSubsystem;
@@ -54,6 +54,10 @@ pub struct WindowOptions {
     pub boot_chosen: Option<fn(BootPatch) -> Result<(), String>>,
     /// Called with each volume chosen in the control panel.
     pub volume_chosen: Option<fn(Volume) -> Result<(), String>>,
+    /// Sound queued before it plays.
+    pub audio_buffer: AudioBuffer,
+    /// Called with each audio buffer chosen in the control panel.
+    pub buffer_chosen: Option<fn(AudioBuffer) -> Result<(), String>>,
     pub auto_resume: bool,
     /// Another desktop owns the settings and automatic checkpoint.
     pub secondary: bool,
@@ -80,6 +84,8 @@ impl Default for WindowOptions {
             input_ready: None,
             boot_chosen: None,
             volume_chosen: None,
+            audio_buffer: AudioBuffer::default(),
+            buffer_chosen: None,
             auto_resume: true,
             secondary: false,
             resume_chosen: None,
@@ -213,6 +219,9 @@ pub fn run_window_with_automation<S: RomStorage + MediaStorage + Send + 'static>
         automation,
     )
     .map_err(|error| error.to_string())?;
+    runtime
+        .send_control(RuntimeRequest::SetAudioBuffer(options.audio_buffer))
+        .map_err(|error| error.to_string())?;
     if let Some(input_ready) = options.input_ready {
         input_ready();
     }

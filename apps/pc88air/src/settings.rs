@@ -7,7 +7,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use pc88_app::{BasicMode, BootConfig, BootPatch, BootSource, CpuClock, ExtRamSize, Volume};
+use pc88_app::{
+    AudioBuffer, BasicMode, BootConfig, BootPatch, BootSource, CpuClock, ExtRamSize, Volume,
+};
 
 /// Overrides the settings file location, for tests and portable setups.
 pub const PATH_VARIABLE: &str = "PC88AIR_SETTINGS";
@@ -92,6 +94,7 @@ pub struct Loaded {
     pub rom_directory: Option<PathBuf>,
     /// The last volume chosen in the control panel.
     pub volume: Option<Volume>,
+    pub audio_buffer: Option<AudioBuffer>,
     pub resume: Option<bool>,
     /// The CRT filter switch from the control panel.
     pub crt_filter: Option<bool>,
@@ -162,6 +165,9 @@ fn apply(loaded: &mut Loaded, key: &str, value: &str) -> bool {
         }
         "volume" => Volume::parse(value)
             .map(|volume| loaded.volume = Some(volume))
+            .is_some(),
+        "audio_buffer" => AudioBuffer::parse(value)
+            .map(|buffer| loaded.audio_buffer = Some(buffer))
             .is_some(),
         "cpu_clock" => BootPatch::parse(None, Some(value))
             .ok()
@@ -314,6 +320,9 @@ fn update(path: &Path, change: impl FnOnce(&mut Loaded)) -> io::Result<()> {
             text.push_str(&format!("{key} = {value}\n"));
         }
     }
+    if let Some(buffer) = saved.audio_buffer {
+        text.push_str(&format!("audio_buffer = {}\n", buffer.millis()));
+    }
     if let Some(fit) = saved.fit_scaling {
         let value = if fit { "fit" } else { "integer" };
         text.push_str(&format!("scaling = {value}\n"));
@@ -339,6 +348,16 @@ pub fn save_volume_to(path: &Path, volume: Volume) -> io::Result<()> {
 pub fn save_volume(volume: Volume) -> Result<(), String> {
     let path = path().ok_or("no settings location")?;
     save_volume_to(&path, volume).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Saves the audio buffer length.
+///
+/// # Errors
+/// Reports a missing settings location or a failed write.
+pub fn save_audio_buffer(buffer: AudioBuffer) -> Result<(), String> {
+    let path = path().ok_or("no settings location")?;
+    update(&path, |saved| saved.audio_buffer = Some(buffer))
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Saves the automatic resume preference.
@@ -417,6 +436,7 @@ mod tests {
                 boot: all,
                 rom_directory: Some("ROM フォルダー/a=b".into()),
                 volume,
+                audio_buffer: None,
                 resume: None,
                 crt_filter: None,
                 fit_scaling: None,
@@ -439,6 +459,16 @@ mod tests {
         assert_eq!(parse("scaling = fit").fit_scaling, Some(true));
         let unknown = parse("scaling = 1.5");
         assert_eq!((unknown.fit_scaling, unknown.warnings.len()), (None, 1));
+    }
+
+    #[test]
+    fn audio_buffer_accepts_only_its_four_lengths() {
+        for buffer in AudioBuffer::ALL {
+            let loaded = parse(&format!("audio_buffer = {}", buffer.millis()));
+            assert_eq!(loaded.audio_buffer, Some(buffer));
+        }
+        let unknown = parse("audio_buffer = 60");
+        assert_eq!((unknown.audio_buffer, unknown.warnings.len()), (None, 1));
     }
 
     #[test]
@@ -478,7 +508,11 @@ mod tests {
         let path = directory.join(FILE_NAME);
         let roms = directory.join("roms");
         fs::create_dir_all(&directory).unwrap();
-        fs::write(&path, "resume = off\ncrt_filter = on\nscaling = fit\n").unwrap();
+        fs::write(
+            &path,
+            "resume = off\naudio_buffer = 150\ncrt_filter = on\nscaling = fit\n",
+        )
+        .unwrap();
         save_choice_to(&path, patch(None, Some(CpuClock::Mhz8), None)).unwrap();
         save_rom_directory_to(&path, &roms).unwrap();
         save_volume_to(&path, Volume::new(40).unwrap()).unwrap();
@@ -493,6 +527,7 @@ mod tests {
                 boot: patch(Some(BasicMode::N), Some(CpuClock::Mhz8), None),
                 rom_directory: Some(roms),
                 volume: Volume::new(40),
+                audio_buffer: Some(AudioBuffer::Ms150),
                 resume: Some(false),
                 crt_filter: Some(true),
                 fit_scaling: Some(true),

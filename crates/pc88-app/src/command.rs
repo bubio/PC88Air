@@ -74,6 +74,59 @@ impl Default for Volume {
     }
 }
 
+/// How much sound the host queues before playing it. A longer queue delays the
+/// sound but covers a slow host that falls behind for a moment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AudioBuffer {
+    #[default]
+    Ms40,
+    Ms100,
+    Ms150,
+    Ms200,
+}
+
+impl AudioBuffer {
+    /// Every length, from the shortest.
+    pub const ALL: [Self; 4] = [Self::Ms40, Self::Ms100, Self::Ms150, Self::Ms200];
+
+    pub const fn millis(self) -> u32 {
+        match self {
+            Self::Ms40 => 40,
+            Self::Ms100 => 100,
+            Self::Ms150 => 150,
+            Self::Ms200 => 200,
+        }
+    }
+
+    /// Parses one of the lengths in milliseconds.
+    pub fn parse(text: &str) -> Option<Self> {
+        let millis = text.parse().ok()?;
+        Self::ALL
+            .into_iter()
+            .find(|buffer| buffer.millis() == millis)
+    }
+
+    /// The next longer length, or `None` at the longest.
+    pub fn longer(self) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|buffer| buffer.millis() > self.millis())
+    }
+
+    /// The next shorter length, or `None` at the shortest.
+    pub fn shorter(self) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .rfind(|buffer| buffer.millis() < self.millis())
+    }
+
+    /// How many frames of about 18 ms a late session makes up for. The sound of
+    /// the rest is never made, so the limit grows with the queue.
+    pub(crate) const fn catch_up_frames(self) -> u32 {
+        self.millis() / 18 - 1
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reset {
     Warm,

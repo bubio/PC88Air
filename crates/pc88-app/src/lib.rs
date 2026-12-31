@@ -19,7 +19,9 @@ pub mod storage;
 pub use boot::{
     BootConfig, BootInputError, BootPatch, BootSource, ExtRamSize, ResolvedBoot, ResolvedSource,
 };
-pub use command::{Command, CommandResult, Drive, ExecutionEffect, KeyAction, Reset, Volume};
+pub use command::{
+    AudioBuffer, Command, CommandResult, Drive, ExecutionEffect, KeyAction, Reset, Volume,
+};
 pub use debug::{CHECKPOINT_CAPACITY, StoppedAt, WATCH_CAPACITY, WatchEntry, WatchError};
 pub use headless::{ExecutionUnit, StepResult, TextProgress};
 pub use launch::{InitialDisk, Launch, LaunchError, StartedSession, open_session};

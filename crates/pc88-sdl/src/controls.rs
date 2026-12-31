@@ -3,8 +3,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use encoding_rs::SHIFT_JIS;
 use pc88_app::{
-    BasicMode, BootConfig, BootPatch, BootSource, CpuClock, Drive, ExtRamSize, InitialDisk,
-    MediaImage, Reset, Runtime, RuntimeRequest, Volume,
+    AudioBuffer, BasicMode, BootConfig, BootPatch, BootSource, CpuClock, Drive, ExtRamSize,
+    InitialDisk, MediaImage, Reset, Runtime, RuntimeRequest, Volume,
 };
 use sdl3::dialog::{DialogError, DialogFileFilter, show_open_file_dialog};
 use sdl3::keyboard::Scancode;
@@ -22,7 +22,7 @@ pub(crate) const CURSOR: Color = Color::RGB(255, 252, 240);
 
 /// Rows per drive: insert, image selection and eject.
 const DRIVE_ACTIONS: usize = 3;
-const ACTIONS: [&str; 16] = [
+const ACTIONS: [&str; 17] = [
     "Drive 1: Insert / Replace",
     "Drive 1: Select Image",
     "Drive 1: Eject",
@@ -34,13 +34,14 @@ const ACTIONS: [&str; 16] = [
     "Boot Source",
     "Extended RAM",
     "Volume",
+    "Audio Buffer",
     "CRT Filter",
     "Scaling",
     "Auto Resume",
     "Hot Reset",
     "Cold Reset",
 ];
-const PANEL_Y: i32 = 131;
+const PANEL_Y: i32 = 118;
 const ROW_HEIGHT: i32 = 13;
 const ROW_Y: i32 = PANEL_Y + 40;
 const MESSAGE_Y: i32 = 376;
@@ -51,11 +52,12 @@ const BASIC_MODE: usize = CPU_CLOCK + 1;
 const BOOT_SOURCE: usize = CPU_CLOCK + 2;
 const EXT_RAM: usize = CPU_CLOCK + 3;
 const VOLUME: usize = CPU_CLOCK + 4;
-const CRT_FILTER: usize = CPU_CLOCK + 5;
-const SCALING: usize = CPU_CLOCK + 6;
-const AUTO_RESUME: usize = CPU_CLOCK + 7;
-const HOT_RESET: usize = CPU_CLOCK + 8;
-const COLD_RESET: usize = CPU_CLOCK + 9;
+const AUDIO_BUFFER: usize = CPU_CLOCK + 5;
+const CRT_FILTER: usize = CPU_CLOCK + 6;
+const SCALING: usize = CPU_CLOCK + 7;
+const AUTO_RESUME: usize = CPU_CLOCK + 8;
+const HOT_RESET: usize = CPU_CLOCK + 9;
+const COLD_RESET: usize = CPU_CLOCK + 10;
 /// Percentage points per key press or click on the Volume row.
 const VOLUME_STEP: i16 = 10;
 const KANJI: [&[u8]; 2] = [
@@ -116,6 +118,9 @@ pub(crate) struct Controls {
     boot_chosen: Option<fn(BootPatch) -> Result<(), String>>,
     /// Records a volume the user chose, so the host can keep it.
     volume_chosen: Option<fn(Volume) -> Result<(), String>>,
+    audio_buffer: AudioBuffer,
+    /// Records a buffer length the user chose, so the host can keep it.
+    buffer_chosen: Option<fn(AudioBuffer) -> Result<(), String>>,
     auto_resume: bool,
     secondary: bool,
     resume_chosen: Option<fn(bool) -> Result<(), String>>,
@@ -133,6 +138,8 @@ impl Controls {
         Self {
             boot_chosen: options.boot_chosen,
             volume_chosen: options.volume_chosen,
+            audio_buffer: options.audio_buffer,
+            buffer_chosen: options.buffer_chosen,
             auto_resume: options.auto_resume,
             resume_chosen: options.resume_chosen,
             secondary: options.secondary,
@@ -413,6 +420,12 @@ impl Controls {
             Scancode::Return | Scancode::KpEnter => self.action(window, runtime),
             Scancode::Left if self.cursor == VOLUME => self.step_volume(runtime, -VOLUME_STEP),
             Scancode::Right if self.cursor == VOLUME => self.step_volume(runtime, VOLUME_STEP),
+            Scancode::Left if self.cursor == AUDIO_BUFFER => {
+                self.set_audio_buffer(runtime, self.audio_buffer.shorter());
+            }
+            Scancode::Right if self.cursor == AUDIO_BUFFER => {
+                self.set_audio_buffer(runtime, self.audio_buffer.longer());
+            }
             Scancode::Left | Scancode::Right
                 if (CPU_CLOCK..=EXT_RAM).contains(&self.cursor)
                     || [CRT_FILTER, SCALING, AUTO_RESUME].contains(&self.cursor) =>
@@ -500,6 +513,12 @@ impl Controls {
                 VOLUME_STEP
             };
             self.step_volume(runtime, delta);
+            return;
+        }
+        if self.cursor == AUDIO_BUFFER {
+            // Enter and clicks only go up, so they wrap to the shortest.
+            let next = self.audio_buffer.longer().unwrap_or_default();
+            self.set_audio_buffer(runtime, Some(next));
             return;
         }
         if let Some(reset) = match self.cursor {
@@ -619,6 +638,23 @@ impl Controls {
         {
             self.message = Some(format!("Settings not saved: {error}"));
         }
+    }
+
+    /// Applies at once; playback restarts after a short silence.
+    fn set_audio_buffer(&mut self, runtime: &Runtime, buffer: Option<AudioBuffer>) {
+        let Some(buffer) = buffer else { return };
+        if runtime
+            .request(RuntimeRequest::SetAudioBuffer(buffer))
+            .is_err()
+        {
+            self.busy();
+            return;
+        }
+        self.audio_buffer = buffer;
+        self.message = self
+            .buffer_chosen
+            .and_then(|save| save(buffer).err())
+            .map(|error| format!("Settings not saved: {error}"));
     }
 
     fn busy(&mut self) {
@@ -778,6 +814,12 @@ impl Controls {
             &format!("{}%", volume.percent()),
             VALUE_X,
             ROW_Y + VOLUME as i32 * ROW_HEIGHT,
+        )?;
+        draw_text(
+            canvas,
+            &format!("{} ms", self.audio_buffer.millis()),
+            VALUE_X,
+            ROW_Y + AUDIO_BUFFER as i32 * ROW_HEIGHT,
         )?;
         draw_text(
             canvas,
@@ -976,7 +1018,7 @@ pub(crate) fn problem(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod drop_tests {
     use super::*;
-    use pc88_app::{Session, SessionMode};
+    use pc88_app::{AudioUpdate, Session, SessionMode};
     use pc88_storage::FsStorage;
     use std::fs;
     use std::time::{Duration, Instant};
@@ -1030,6 +1072,46 @@ mod drop_tests {
             ),
             (true, true, Some("Settings not saved: write failed"))
         );
+    }
+
+    #[test]
+    fn the_audio_buffer_steps_through_its_lengths_and_is_saved() {
+        let session = Session::new(
+            BootConfig::default(),
+            SessionMode::Paused,
+            Default::default(),
+            Default::default(),
+        );
+        let (updates, heard) = mpsc::channel();
+        let audio = move |update| {
+            if let AudioUpdate::Buffer(buffer) = update {
+                updates.send(buffer.millis()).unwrap();
+            }
+        };
+        let runtime = Runtime::start(session, FsStorage, vec![], audio, |_| {}).unwrap();
+        let mut controls = Controls::new(&WindowOptions {
+            audio_buffer: AudioBuffer::Ms150,
+            buffer_chosen: Some(|buffer| match buffer {
+                AudioBuffer::Ms200 => Err("write failed".into()),
+                _ => Ok(()),
+            }),
+            ..WindowOptions::default()
+        });
+        controls.set_audio_buffer(&runtime, controls.audio_buffer.longer());
+        // A length that cannot be saved still applies.
+        assert_eq!(
+            (controls.audio_buffer, controls.message.as_deref()),
+            (AudioBuffer::Ms200, Some("Settings not saved: write failed"))
+        );
+        controls.set_audio_buffer(&runtime, controls.audio_buffer.longer());
+        assert_eq!(controls.audio_buffer, AudioBuffer::Ms200);
+        controls.set_audio_buffer(&runtime, controls.audio_buffer.shorter());
+        assert_eq!(
+            (controls.audio_buffer, controls.message.as_deref()),
+            (AudioBuffer::Ms150, None)
+        );
+        runtime.stop().unwrap();
+        assert_eq!(heard.iter().collect::<Vec<_>>(), [200, 150]);
     }
 
     fn settle(controls: &mut Controls, runtime: &Runtime) {
