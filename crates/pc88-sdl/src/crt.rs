@@ -13,18 +13,16 @@ const GAP_BRIGHT: f32 = 0.80;
 /// Phosphor glow and the warm PC-KD854-like tint.
 const GLOW: f32 = 1.08;
 const BLUE: f32 = 0.95;
-/// Afterglow kept per frame (P22 phosphor: red slowest, blue fastest), as
-/// `((16 * glow + bias) * factor) >> 16` for the bytes of a `0x00RRGGBB` pixel
-/// from blue up. For every glow this equals rounding `glow * decay` with
-/// decays of 0.30, 0.50 and 0.55, and vector units do it on many bytes at once.
-const FADE_BIAS: [u16; 4] = [30, 25, 16, 0];
-const FADE_FACTOR: [u16; 4] = [1228, 2044, 2252, 0];
-/// Pixels faded together.
-const BLOCK: usize = 8;
+/// Afterglow kept per frame (P22 phosphor: red slowest, blue fastest), as the
+/// bias and factor in `((16 * glow + bias) * factor) >> 16`. For every glow
+/// this equals rounding `glow * decay` with decays of 0.55, 0.50 and 0.30.
+const FADE_RED: (u16, u16) = (16, 2252);
+const FADE_GREEN: (u16, u16) = (25, 2044);
+const FADE_BLUE: (u16, u16) = (30, 1228);
 /// Pixels that are filtered or left alone together. Games often change a few
 /// pixels in most rows, whose glow then fades for about ten frames, so whole
 /// rows would be mostly wasted work. A row has a bit for each span in a `u64`.
-const SPAN: usize = 2 * BLOCK;
+const SPAN: usize = 16;
 
 /// Filter state; the afterglow carries over from one guest frame to the next.
 pub(crate) struct CrtFilter {
@@ -38,11 +36,10 @@ pub(crate) struct CrtFilter {
     output: Vec<u32>,
     /// The glow of the rows that the vignette darkens.
     corner_glow: Vec<u32>,
-    vignette: Vec<f32>,
+    /// How much light the vignette lets through, for [`darken`].
+    vignette: Vec<u32>,
     /// Light of the colors seen so far, for even rows and for gaps.
     lights: [Box<Lights>; 2],
-    /// Light of the span at hand.
-    lit: [u32; SPAN],
 }
 
 struct Row {
@@ -57,7 +54,7 @@ impl CrtFilter {
         let vignette: Vec<f32> = (0..height)
             .flat_map(|y| (0..width).map(move |x| vignette(x, y, width, height)))
             .collect();
-        assert!(width.div_ceil(SPAN) <= u64::BITS as usize);
+        assert!(width.is_multiple_of(SPAN) && width / SPAN <= u64::BITS as usize);
         let rows = vignette
             .chunks_exact(width)
             .map(|row| Row {
@@ -71,9 +68,8 @@ impl CrtFilter {
             source: vec![0; width * height],
             output: vec![0; width * height],
             corner_glow: vec![0; width * height],
-            vignette,
+            vignette: vignette.into_iter().map(darken_factor).collect(),
             lights: [false, true].map(|gap| Box::new(Lights::new(gap))),
-            lit: [0; SPAN],
         }
     }
 
@@ -104,44 +100,29 @@ impl CrtFilter {
         for (y, ((((((pixels, source), output), corner_glow), vignette), row), changed)) in
             rows.enumerate()
         {
-            let mut active = std::mem::take(&mut row.fading);
-            if differ(source, pixels) {
-                let spans = source.chunks_mut(SPAN).zip(pixels.chunks(SPAN));
-                for (index, (source, pixels)) in spans.enumerate() {
-                    if differ(source, pixels) {
-                        source.copy_from_slice(pixels);
-                        active |= 1 << index;
-                    }
-                }
+            let fading = std::mem::take(&mut row.fading);
+            if fading == 0 && !differ(source, pixels) {
+                *changed = false;
+                continue;
             }
             let lights = &mut self.lights[y % 2];
-            while active != 0 {
-                let index = active.trailing_zeros() as usize;
-                active &= active - 1;
-                let start = index * SPAN;
-                if start >= width {
-                    break;
-                }
-                let span = start..width.min(start + SPAN);
-                let lit = &mut self.lit[..span.len()];
-                lights.look_up(&pixels[span.clone()], lit);
-                let output = &mut output[span.clone()];
-                if row.clear {
-                    row.fading |= u64::from(fade(output, lit)) << index;
+            let (pixels, _) = pixels.as_chunks::<SPAN>();
+            let (source, _) = source.as_chunks_mut::<SPAN>();
+            let (output, _) = output.as_chunks_mut::<SPAN>();
+            let (corner_glow, _) = corner_glow.as_chunks_mut::<SPAN>();
+            let (vignette, _) = vignette.as_chunks::<SPAN>();
+            for (index, (source, pixels)) in source.iter_mut().zip(pixels).enumerate() {
+                if differ(source, pixels) {
+                    *source = *pixels;
+                } else if fading >> index & 1 == 0 {
                     continue;
                 }
-                let glow = &mut corner_glow[span.clone()];
-                if fade(glow, lit) {
+                let lit = lights.look_up(pixels);
+                if row.clear {
+                    row.fading |= u64::from(fade(&mut output[index], &lit)) << index;
+                } else if fade(&mut corner_glow[index], &lit) {
                     row.fading |= 1 << index;
-                    for ((output, &glow), &shade) in
-                        output.iter_mut().zip(&*glow).zip(&vignette[span])
-                    {
-                        *output = if shade == 1.0 {
-                            glow
-                        } else {
-                            darken(glow, shade)
-                        };
-                    }
+                    darken(&mut output[index], &corner_glow[index], &vignette[index]);
                 }
             }
             *changed = row.fading != 0;
@@ -156,45 +137,51 @@ impl CrtFilter {
 
 /// Lets the glow of a span fade for one frame, but not below the light it gets.
 /// Returns whether any of it changed.
-fn fade(glow: &mut [u32], lit: &[u32]) -> bool {
-    let (blocks, rest) = glow.as_chunks_mut::<BLOCK>();
-    let (lit_blocks, lit_rest) = lit.as_chunks::<BLOCK>();
-    let mut changed = 0;
-    for (glow, lit) in blocks.iter_mut().zip(lit_blocks) {
-        changed |= fade_block(glow, lit);
-    }
-    for (glow, lit) in rest.iter_mut().zip(lit_rest) {
-        let mut block = [*glow; BLOCK];
-        changed |= fade_block(&mut block, &[*lit; BLOCK]);
-        *glow = block[0];
-    }
-    changed != 0
-}
-
-#[inline(always)]
-fn fade_block(glow: &mut [u32; BLOCK], lit: &[u32; BLOCK]) -> u32 {
+///
+/// Compilers turn this into vector code because every step works on 16-bit
+/// halves of the pixels: blue and red are the low bytes, green a high one.
+fn fade(glow: &mut [u32; SPAN], lit: &[u32; SPAN]) -> bool {
+    const HALVES: usize = 2 * SPAN;
+    let halves = |pixels: &[u32; SPAN]| -> [u16; HALVES] {
+        std::array::from_fn(|i| (pixels[i / 2] >> (i % 2 * 16)) as u16)
+    };
+    let faded = |glow: u16, (bias, factor): (u16, u16)| {
+        ((u32::from(glow * 16 + bias) * u32::from(factor)) >> 16) as u16
+    };
     let old = *glow;
-    let mut bytes = [[0; 4]; BLOCK];
-    for ((bytes, glow), lit) in bytes.iter_mut().zip(old).zip(lit) {
-        let (glow, lit) = (glow.to_le_bytes(), lit.to_le_bytes());
-        for channel in 0..4 {
-            let scaled = u16::from(glow[channel]) * 16 + FADE_BIAS[channel];
-            let faded = (u32::from(scaled) * u32::from(FADE_FACTOR[channel])) >> 16;
-            bytes[channel] = lit[channel].max(faded as u8);
-        }
+    let (from, lit) = (halves(&old), halves(lit));
+    let (mut low, mut high) = ([0; HALVES], [0; HALVES]);
+    for i in 0..HALVES {
+        let fade = if i % 2 == 0 { FADE_BLUE } else { FADE_RED };
+        low[i] = faded(from[i] & 0xff, fade);
     }
-    *glow = bytes.map(u32::from_le_bytes);
-    old.iter()
-        .zip(glow)
-        .fold(0, |changed, (old, new)| changed | (old ^ *new))
+    for i in 0..HALVES {
+        // The high byte of the upper half is unused.
+        let fade = if i % 2 == 0 { FADE_GREEN } else { (0, 0) };
+        high[i] = faded(from[i] >> 8, fade);
+    }
+    for i in 0..HALVES {
+        low[i] = low[i].max(lit[i] & 0xff) | high[i].max(lit[i] >> 8) << 8;
+    }
+    *glow = std::array::from_fn(|i| u32::from(low[2 * i]) | u32::from(low[2 * i + 1]) << 16);
+    differ(&old, glow)
 }
 
-/// One corner pixel behind the vignette.
-fn darken(glow: u32, shade: f32) -> u32 {
-    let shaded = glow
-        .to_be_bytes()
-        .map(|channel| unorm(f32::from(channel) / 255.0 * shade));
-    u32::from_be_bytes(shaded)
+/// The factor for [`darken`] from the part of the light that comes through.
+fn darken_factor(shade: f32) -> u32 {
+    (shade * (1 << 24) as f32) as u32 + 2
+}
+
+/// The glow behind the vignette.
+///
+/// The 2 above and the 200 here settle ties: with them, this equals rounding
+/// `glow * shade` in floating point for every shade of a 640x400 picture.
+fn darken(output: &mut [u32; SPAN], glow: &[u32; SPAN], factors: &[u32; SPAN]) {
+    const HALF: u32 = (1 << 23) - 200;
+    for ((output, &glow), &factor) in output.iter_mut().zip(glow).zip(factors) {
+        let channel = |shift: u32| (((glow >> shift & 0xff) * factor + HALF) >> 24) << shift;
+        *output = channel(0) | channel(8) | channel(16);
+    }
 }
 
 /// Remembers [`emitted`] by color.
@@ -215,15 +202,15 @@ impl Lights {
         }
     }
 
-    fn look_up(&mut self, pixels: &[u32], lit: &mut [u32]) {
-        for (&pixel, lit) in pixels.iter().zip(lit) {
+    fn look_up(&mut self, pixels: &[u32; SPAN]) -> [u32; SPAN] {
+        pixels.map(|pixel| {
             let index = pixel >> 15 & 0x1c0 | pixel >> 10 & 0x38 | pixel >> 5 & 7;
             let entry = &mut self.entries[index as usize];
             if entry.0 != pixel {
                 *entry = (pixel, emitted(pixel, self.gap));
             }
-            *lit = entry.1;
-        }
+            entry.1
+        })
     }
 }
 
@@ -273,7 +260,7 @@ mod tests {
 
     fn center(filter: &mut CrtFilter, frame: &[u32], row: usize) -> u32 {
         filter.apply(frame, &mut [false; 4]);
-        filter.output()[row * 4 + 2]
+        filter.output()[row * SPAN + 2]
     }
 
     /// The filter written out per pixel, without its shortcuts.
@@ -363,32 +350,51 @@ mod tests {
 
     #[test]
     fn odd_rows_are_darker_than_even_rows() {
-        let mut filter = CrtFilter::new(4, 4);
-        let frame = [GRAY; 16];
+        let mut filter = CrtFilter::new(SPAN, 4);
+        let frame = [GRAY; 4 * SPAN];
         filter.apply(&frame, &mut [false; 4]);
         let output = filter.output();
-        assert!(output[4 + 1] & 0xff < output[1] & 0xff);
+        assert!(output[SPAN + 1] & 0xff < output[1] & 0xff);
     }
 
     #[test]
     fn glow_brightens_and_warms_a_line() {
-        let mut filter = CrtFilter::new(4, 4);
-        assert_eq!(center(&mut filter, &[GRAY; 16], 0), 0x008a_8a83);
+        let mut filter = CrtFilter::new(SPAN, 4);
+        assert_eq!(center(&mut filter, &[GRAY; 4 * SPAN], 0), 0x008a_8a83);
     }
 
     #[test]
     fn afterglow_fades_red_slowest() {
-        let mut filter = CrtFilter::new(4, 4);
-        filter.apply(&[GRAY; 16], &mut [false; 4]);
-        assert_eq!(center(&mut filter, &[0; 16], 0), 0x004c_4527);
+        let mut filter = CrtFilter::new(SPAN, 4);
+        filter.apply(&[GRAY; 4 * SPAN], &mut [false; 4]);
+        assert_eq!(center(&mut filter, &[0; 4 * SPAN], 0), 0x004c_4527);
     }
 
     #[test]
     fn reset_drops_the_afterglow() {
-        let mut filter = CrtFilter::new(4, 4);
-        filter.apply(&[WHITE; 16], &mut [false; 4]);
+        let mut filter = CrtFilter::new(SPAN, 4);
+        filter.apply(&[WHITE; 4 * SPAN], &mut [false; 4]);
         filter.reset();
-        assert_eq!(center(&mut filter, &[0; 16], 0), 0);
+        assert_eq!(center(&mut filter, &[0; 4 * SPAN], 0), 0);
+    }
+
+    #[test]
+    fn darken_rounds_every_glow_like_floating_point() {
+        // The picture is symmetric, so one corner has every shade.
+        let shades = (0..200).flat_map(|y| (0..320).map(move |x| vignette(x, y, 640, 400)));
+        for shade in shades.filter(|&shade| shade != 1.0).chain([1.0]) {
+            let factors = [darken_factor(shade); SPAN];
+            for first in (0..=255).step_by(SPAN) {
+                let glow = std::array::from_fn(|i| (first + i as u32) * 0x0001_0101);
+                let mut output = [0; SPAN];
+                darken(&mut output, &glow, &factors);
+                let expected = glow.map(|glow| {
+                    let level = (glow & 0xff) as f32 / 255.0 * shade * 255.0;
+                    level.round() as u32 * 0x0001_0101
+                });
+                assert_eq!(output, expected, "shade {shade}");
+            }
+        }
     }
 
     #[test]
