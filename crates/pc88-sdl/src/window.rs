@@ -20,6 +20,7 @@ use sdl3::messagebox::{
 };
 use sdl3::mouse::MouseButton;
 use sdl3::pixels::{Color, PixelFormat};
+use sdl3::rect::Rect;
 use sdl3::render::{
     BlendMode, FRect, ScaleMode, Texture, TextureCreator, WindowCanvas, create_renderer,
 };
@@ -32,6 +33,7 @@ use crate::controls::Controls;
 use crate::crt::CrtFilter;
 use crate::gamepad::KeyConfig;
 use crate::input::{KeyboardInput, WindowKeys, host_shortcut, physically_held};
+use crate::rows::{differ, spans};
 use crate::status::{BAR_HEIGHT, StatusBar};
 
 const WIDTH: u32 = 640;
@@ -352,6 +354,7 @@ fn render_loop(
     let mut composed = None;
     let mut crt = CrtFilter::new(WIDTH as usize, HEIGHT as usize);
     let mut refilter = false;
+    let mut changed = [false; HEIGHT as usize];
     let mut dropped = Vec::new();
     let mut notice_until = None;
     let mut next_slot = Instant::now();
@@ -609,29 +612,44 @@ fn render_loop(
         // The CRT afterglow keeps fading over identical guest frames.
         let stale = refilter || uploaded.is_none();
         let old = uploaded.as_ref().filter(|old| old.id != update.id);
-        let changed = if controls.crt_filter {
-            (stale || old.is_some()) && crt.apply(&update.frame.pixels)
+        let pixels = &update.frame.pixels;
+        if controls.crt_filter && (stale || old.is_some()) {
+            crt.apply(pixels, &mut changed);
+        } else if let Some(old) = old {
+            let (rows, _) = pixels.as_chunks::<{ WIDTH as usize }>();
+            let (old_rows, _) = old.frame.pixels.as_chunks::<{ WIDTH as usize }>();
+            for ((changed, row), old) in changed.iter_mut().zip(rows).zip(old_rows) {
+                *changed = differ(row, old);
+            }
         } else {
-            old.is_some_and(|old| old.frame.pixels != update.frame.pixels)
-        };
-        let upload_needed = stale || changed;
-        if upload_needed {
-            let pixels = if controls.crt_filter {
-                crt.output()
-            } else {
-                &update.frame.pixels
-            };
-            texture
-                .with_lock(None, |bytes, pitch| upload(bytes, pitch, pixels))
-                .map_err(|error| error.to_string())?;
-            refilter = false;
+            changed.fill(false);
         }
+        if stale {
+            changed.fill(true);
+        }
+        let spans = spans(&changed);
+        let picture = if controls.crt_filter {
+            crt.output()
+        } else {
+            pixels
+        };
+        for span in &spans {
+            // Not a lock: that copies once more, and with OpenGL ES it sends
+            // the whole texture for any part.
+            let area = Rect::new(0, span.start as i32, WIDTH, span.len() as u32);
+            let width = WIDTH as usize;
+            let rows = as_bytes(&picture[span.start * width..span.end * width]);
+            texture
+                .update(area, rows, width * size_of::<u32>())
+                .map_err(|error| error.to_string())?;
+        }
+        refilter = false;
         let frame_id = update.id;
         uploaded = Some(update);
         // The window already shows a frame that looks like the one before it.
         // It still gets a timing record, but drawing it again would only keep
         // the GPU and the desktop's compositor busy.
-        let visible = upload_needed || redraw || controls.open || presented_controls;
+        let visible = !spans.is_empty() || redraw || controls.open || presented_controls;
         let draw = |canvas: &mut WindowCanvas| {
             draw_screen(canvas, texture, &status, controls.open)?;
             controls.draw(canvas, runtime)?;
@@ -774,14 +792,10 @@ fn exit_choice(window: &sdl3::video::Window, error: &str) -> RuntimeRequest {
     }
 }
 
-/// Copies `0x00RRGGBB` pixels into a locked XRGB8888 texture, whose rows may be padded.
-fn upload(bytes: &mut [u8], pitch: usize, pixels: &[u32]) {
-    let width = WIDTH as usize;
-    for (row, source) in bytes.chunks_mut(pitch).zip(pixels.chunks_exact(width)) {
-        for (texel, pixel) in row.as_chunks_mut::<4>().0.iter_mut().zip(source) {
-            *texel = pixel.to_ne_bytes();
-        }
-    }
+/// `0x00RRGGBB` pixels as the bytes of an XRGB8888 texture.
+fn as_bytes(pixels: &[u32]) -> &[u8] {
+    // SAFETY: the bytes of a `u32` slice are initialized and need no alignment.
+    unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast(), size_of_val(pixels)) }
 }
 
 #[derive(Debug, PartialEq, Eq)]

@@ -12,6 +12,7 @@ mod input;
 #[cfg(target_os = "linux")]
 mod locale;
 mod rom_setup;
+mod rows;
 mod status;
 mod window;
 
