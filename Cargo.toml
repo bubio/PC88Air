@@ -43,6 +43,9 @@ sdl3 = { version = "=0.23.0", default-features = false, features = ["build-from-
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
+# Give the pc88air package no opt-level of its own: it links the executable, so
+# with fat LTO its level applies to the final optimization of every crate. At
+# "z" that leaves out vector code, and the CRT filter takes twice as long.
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -59,12 +62,6 @@ opt-level = "z"
 # Filesystem operations run when loading or saving media and ROMs.
 [profile.release.package.pc88-storage]
 opt-level = "z"
-
-# CLI parsing and launch code run only during startup. A package's own profile
-# does not inherit `strip`, and this package links the executable.
-[profile.release.package.pc88air]
-opt-level = "z"
-strip = "symbols"
 
 # Release code with symbols, for sampling profilers and `cargo bloat`.
 [profile.profiling]
