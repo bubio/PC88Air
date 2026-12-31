@@ -1,5 +1,4 @@
 use crate::automation;
-#[cfg(windows)]
 use crate::performance;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -288,11 +287,8 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
     let mut first_present = true;
     let report_audio = startup_timing_enabled();
     let mut audio_started = false;
-    #[cfg(windows)]
     let trace = performance::Trace::from_environment().map_err(|error| error.to_string())?;
-    #[cfg(windows)]
     let frames = trace.as_ref().map(performance::Trace::recorder);
-    #[cfg(windows)]
     let presentations = trace.as_ref().map(performance::Trace::recorder);
     let hosted = run_window_with_automation(
         started.session,
@@ -313,14 +309,12 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
             scaling_chosen: writable.then_some(settings::save_scaling),
             ..WindowOptions::default()
         },
-        move |_frame| {
-            #[cfg(windows)]
+        move |frame| {
             if let Some(frames) = &frames {
-                frames.frame(_frame);
+                frames.frame(frame);
             }
         },
         move |timing, audio| {
-            #[cfg(windows)]
             if let Some(presentations) = &presentations {
                 presentations.present(timing, audio);
             }
@@ -335,7 +329,6 @@ fn start(arguments: &[OsString]) -> Result<(), String> {
         },
         automation::DesktopAutomation::new(launch.mcp_listen, launch.mcp_port),
     );
-    #[cfg(windows)]
     if let Some(trace) = trace {
         trace.finish().map_err(|error| error.to_string())?;
     }

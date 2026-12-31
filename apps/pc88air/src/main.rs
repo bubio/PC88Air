@@ -10,7 +10,6 @@ mod automation;
 mod console;
 mod desktop;
 mod mcp_args;
-#[cfg(windows)]
 mod performance;
 
 fn launch_error(error: impl std::fmt::Display) -> ExitCode {

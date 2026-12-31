@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use pc88_app::PublishedFrame;
 use pc88_sdl::{AudioMetrics, PresentationTiming};
+#[cfg(windows)]
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 const QUEUE_CAPACITY: usize = 512;
@@ -40,6 +41,19 @@ struct Clock {
 }
 
 impl Clock {
+    /// Nanoseconds since the trace began.
+    #[cfg(not(windows))]
+    fn calibrate() -> io::Result<Self> {
+        Ok(Self {
+            instant: Instant::now(),
+            counter: 0,
+            frequency: 1_000_000_000,
+            alignment: 0,
+        })
+    }
+
+    /// The system's performance counter, to match other tools' traces.
+    #[cfg(windows)]
     fn calibrate() -> io::Result<Self> {
         let (mut before, mut after, mut frequency) = (0, 0, 0);
         // QPC writes to live local buffers.
