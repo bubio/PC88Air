@@ -606,17 +606,18 @@ fn render_loop(
             thread::park_timeout(Duration::from_millis(4));
             continue;
         };
-        // Identical frames still get their own presentation and timing record.
-        // Only the transfer to the streaming texture can be omitted, except
-        // that the CRT afterglow keeps fading over identical guest frames.
-        if refilter
-            || uploaded.as_ref().is_none_or(|old| {
-                old.id != update.id
-                    && (controls.crt_filter || old.frame.pixels != update.frame.pixels)
-            })
-        {
+        // The CRT afterglow keeps fading over identical guest frames.
+        let stale = refilter || uploaded.is_none();
+        let old = uploaded.as_ref().filter(|old| old.id != update.id);
+        let changed = if controls.crt_filter {
+            (stale || old.is_some()) && crt.apply(&update.frame.pixels)
+        } else {
+            old.is_some_and(|old| old.frame.pixels != update.frame.pixels)
+        };
+        let upload_needed = stale || changed;
+        if upload_needed {
             let pixels = if controls.crt_filter {
-                crt.apply(&update.frame.pixels)
+                crt.output()
             } else {
                 &update.frame.pixels
             };
@@ -627,6 +628,10 @@ fn render_loop(
         }
         let frame_id = update.id;
         uploaded = Some(update);
+        // The window already shows a frame that looks like the one before it.
+        // It still gets a timing record, but drawing it again would only keep
+        // the GPU and the desktop's compositor busy.
+        let visible = upload_needed || redraw || controls.open || presented_controls;
         let draw = |canvas: &mut WindowCanvas| {
             draw_screen(canvas, texture, &status, controls.open)?;
             controls.draw(canvas, runtime)?;
@@ -635,12 +640,14 @@ fn render_loop(
             }
             Ok(())
         };
-        match &mut composed {
-            Some(target) => draw_composed(canvas, target, draw)?,
-            None => draw(canvas)?,
+        if visible {
+            match &mut composed {
+                Some(target) => draw_composed(canvas, target, draw)?,
+                None => draw(canvas)?,
+            }
         }
         let started = Instant::now();
-        let success = canvas.present();
+        let success = !visible || canvas.present();
         present(
             PresentationTiming {
                 frame_id,
@@ -656,6 +663,9 @@ fn render_loop(
         }
         if stop_at.is_some_and(|limit| frame_id >= limit) {
             request_close(runtime, &mut keyboard, &mut closing)?;
+        }
+        if !visible {
+            continue;
         }
         // Rate-limit host redraws without delaying a newly published guest frame.
         next_slot = started + options.presentation_interval;

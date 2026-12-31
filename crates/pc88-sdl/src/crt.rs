@@ -5,88 +5,214 @@
 //! backend and gives the same pixels on every OS. Screenshots and MCP keep
 //! the unfiltered guest frame.
 
+use std::ops::Range;
+
 /// Scanline gap brightness for black and white pixels; brighter ones bleed more.
 const GAP_DARK: f32 = 0.55;
 const GAP_BRIGHT: f32 = 0.80;
 /// Phosphor glow and the warm PC-KD854-like tint.
 const GLOW: f32 = 1.08;
 const BLUE: f32 = 0.95;
-/// Afterglow kept per frame (P22 phosphor: red slowest, blue fastest).
-const DECAY: [f32; 3] = [0.55, 0.50, 0.30];
+/// Afterglow kept per frame (P22 phosphor: red slowest, blue fastest), as
+/// `((16 * glow + bias) * factor) >> 16` for the bytes of a `0x00RRGGBB` pixel
+/// from blue up. For every glow this equals rounding `glow * decay` with
+/// decays of 0.30, 0.50 and 0.55, and vector units do it on many bytes at once.
+const FADE_BIAS: [u16; 4] = [30, 25, 16, 0];
+const FADE_FACTOR: [u16; 4] = [1228, 2044, 2252, 0];
+/// Pixels faded together.
+const BLOCK: usize = 8;
 
 /// Filter state; the afterglow carries over from one guest frame to the next.
 pub(crate) struct CrtFilter {
     width: usize,
+    rows: Vec<Row>,
+    /// The guest frame that `glow` last took light from.
+    source: Vec<u32>,
     /// Glow before the vignette, quantized to 8 bits per channel like
     /// Bubilator88's RGBA8 persistence texture.
-    persistence: Vec<[u8; 3]>,
-    /// The glow one frame later, by channel and present value.
-    faded: [[u8; 256]; 3],
+    glow: Vec<u32>,
     vignette: Vec<f32>,
+    /// Always `glow` with the vignette applied.
     output: Vec<u32>,
+    /// Light of the colors seen so far, for even rows and for gaps.
+    lights: [Box<Lights>; 2],
+    /// Light of the row at hand.
+    lit: Vec<u32>,
+}
+
+struct Row {
+    /// Columns the vignette leaves alone; it darkens only the corners.
+    clear: Range<usize>,
+    /// The same source again would leave the glow as it is.
+    settled: bool,
 }
 
 impl CrtFilter {
     pub(crate) fn new(width: usize, height: usize) -> Self {
-        let vignette = (0..height)
+        let vignette: Vec<f32> = (0..height)
             .flat_map(|y| (0..width).map(move |x| vignette(x, y, width, height)))
+            .collect();
+        let rows = vignette
+            .chunks_exact(width)
+            .map(|row| {
+                let start = row.iter().take_while(|&&shade| shade != 1.0).count();
+                let len = row[start..].iter().take_while(|&&shade| shade == 1.0);
+                Row {
+                    clear: start..start + len.count(),
+                    settled: false,
+                }
+            })
             .collect();
         Self {
             width,
-            persistence: vec![[0; 3]; width * height],
-            faded: DECAY
-                .map(|decay| std::array::from_fn(|glow| unorm(glow as f32 / 255.0 * decay))),
+            rows,
+            source: vec![0; width * height],
+            glow: vec![0; width * height],
             vignette,
             output: vec![0; width * height],
+            lights: [false, true].map(|gap| Box::new(Lights::new(gap))),
+            lit: vec![0; width],
         }
     }
 
     /// Forgets the afterglow, so turning the filter on shows no stale ghost.
     pub(crate) fn reset(&mut self) {
-        self.persistence.fill([0; 3]);
+        self.glow.fill(0);
+        self.output.fill(0);
+        for row in &mut self.rows {
+            row.settled = false;
+        }
     }
 
-    /// Filters one `0x00RRGGBB` frame of the size given to [`CrtFilter::new`].
+    /// Filters one `0x00RRGGBB` frame of the size given to [`CrtFilter::new`]
+    /// and returns whether [`CrtFilter::output`] changed.
     ///
     /// The guest frame is always 400 rows with 200-line modes doubled, so
     /// every odd row is a scanline gap, as in Bubilator88 for both modes.
-    pub(crate) fn apply(&mut self, pixels: &[u32]) -> &[u32] {
+    pub(crate) fn apply(&mut self, pixels: &[u32]) -> bool {
+        let width = self.width;
+        let mut changed = false;
         let rows = pixels
-            .chunks_exact(self.width)
-            .zip(self.persistence.chunks_exact_mut(self.width))
-            .zip(self.vignette.chunks_exact(self.width))
-            .zip(self.output.chunks_exact_mut(self.width));
-        for (y, (((source, glow), vignette), output)) in rows.enumerate() {
-            let gap = y % 2 == 1;
-            // Neighbouring pixels mostly share a color, so each run computes
-            // its light once.
-            let mut run = 0;
-            let mut lit = emitted(run, gap);
-            for (((&pixel, glow), &vignette), output) in
-                source.iter().zip(glow).zip(vignette).zip(output)
-            {
-                if pixel != run {
-                    run = pixel;
-                    lit = emitted(pixel, gap);
+            .chunks_exact(width)
+            .zip(self.source.chunks_exact_mut(width))
+            .zip(self.glow.chunks_exact_mut(width))
+            .zip(self.vignette.chunks_exact(width))
+            .zip(self.output.chunks_exact_mut(width))
+            .zip(&mut self.rows);
+        for (y, (((((pixels, source), glow), vignette), output), row)) in rows.enumerate() {
+            if differ(source, pixels) {
+                source.copy_from_slice(pixels);
+            } else if row.settled {
+                continue;
+            }
+            self.lights[y % 2].look_up(pixels, &mut self.lit);
+            let Range { start, end } = row.clear;
+            if !fade(glow, &self.lit) {
+                row.settled = true;
+                continue;
+            }
+            row.settled = false;
+            changed = true;
+            output[start..end].copy_from_slice(&glow[start..end]);
+            for corner in [0..start, end..width] {
+                for ((output, glow), shade) in output[corner.clone()]
+                    .iter_mut()
+                    .zip(&glow[corner.clone()])
+                    .zip(&vignette[corner])
+                {
+                    *output = darken(*glow, *shade);
                 }
-                for ((glow, lit), faded) in glow.iter_mut().zip(lit).zip(&self.faded) {
-                    *glow = lit.max(faded[usize::from(*glow)]);
-                }
-                // Only the corners are darkened.
-                let [red, green, blue] = if vignette == 1.0 {
-                    *glow
-                } else {
-                    glow.map(|channel| unorm(f32::from(channel) / 255.0 * vignette))
-                };
-                *output = u32::from_be_bytes([0, red, green, blue]);
             }
         }
+        changed
+    }
+
+    /// The picture after the last [`CrtFilter::apply`], as `0x00RRGGBB`.
+    pub(crate) fn output(&self) -> &[u32] {
         &self.output
     }
 }
 
+/// Whether two rows differ, by whole words: some C libraries compare bytes.
+fn differ(a: &[u32], b: &[u32]) -> bool {
+    a.iter().zip(b).fold(0, |bits, (a, b)| bits | (a ^ b)) != 0
+}
+
+/// Lets the glow of a row fade for one frame, but not below the light it gets.
+/// Returns whether any of it changed.
+fn fade(glow: &mut [u32], lit: &[u32]) -> bool {
+    let (blocks, rest) = glow.as_chunks_mut::<BLOCK>();
+    let (lit_blocks, lit_rest) = lit.as_chunks::<BLOCK>();
+    let mut changed = 0;
+    for (glow, lit) in blocks.iter_mut().zip(lit_blocks) {
+        changed |= fade_block(glow, lit);
+    }
+    for (glow, lit) in rest.iter_mut().zip(lit_rest) {
+        let mut block = [*glow; BLOCK];
+        changed |= fade_block(&mut block, &[*lit; BLOCK]);
+        *glow = block[0];
+    }
+    changed != 0
+}
+
+#[inline(always)]
+fn fade_block(glow: &mut [u32; BLOCK], lit: &[u32; BLOCK]) -> u32 {
+    let old = *glow;
+    let mut bytes = [[0; 4]; BLOCK];
+    for ((bytes, glow), lit) in bytes.iter_mut().zip(old).zip(lit) {
+        let (glow, lit) = (glow.to_le_bytes(), lit.to_le_bytes());
+        for channel in 0..4 {
+            let scaled = u16::from(glow[channel]) * 16 + FADE_BIAS[channel];
+            let faded = (u32::from(scaled) * u32::from(FADE_FACTOR[channel])) >> 16;
+            bytes[channel] = lit[channel].max(faded as u8);
+        }
+    }
+    *glow = bytes.map(u32::from_le_bytes);
+    old.iter()
+        .zip(glow)
+        .fold(0, |changed, (old, new)| changed | (old ^ *new))
+}
+
+/// One corner pixel behind the vignette.
+fn darken(glow: u32, shade: f32) -> u32 {
+    let shaded = glow
+        .to_be_bytes()
+        .map(|channel| unorm(f32::from(channel) / 255.0 * shade));
+    u32::from_be_bytes(shaded)
+}
+
+/// Remembers [`emitted`] by color.
+///
+/// The guest's 512 colors have 3 bits per channel, whose top bits all differ,
+/// so each has an entry of its own. Any other color takes over an entry.
+struct Lights {
+    gap: bool,
+    /// Color and light; every entry holds a valid pair from the start.
+    entries: [(u32, u32); 512],
+}
+
+impl Lights {
+    fn new(gap: bool) -> Self {
+        Self {
+            gap,
+            entries: [(0, emitted(0, gap)); 512],
+        }
+    }
+
+    fn look_up(&mut self, pixels: &[u32], lit: &mut [u32]) {
+        for (&pixel, lit) in pixels.iter().zip(lit) {
+            let index = pixel >> 15 & 0x1c0 | pixel >> 10 & 0x38 | pixel >> 5 & 7;
+            let entry = &mut self.entries[index as usize];
+            if entry.0 != pixel {
+                *entry = (pixel, emitted(pixel, self.gap));
+            }
+            *lit = entry.1;
+        }
+    }
+}
+
 /// Light that a `0x00RRGGBB` pixel gives off, before afterglow and vignette.
-fn emitted(pixel: u32, gap: bool) -> [u8; 3] {
+fn emitted(pixel: u32, gap: bool) -> u32 {
     let [_, red, green, blue] = pixel.to_be_bytes();
     let mut color = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
     if gap {
@@ -96,7 +222,8 @@ fn emitted(pixel: u32, gap: bool) -> [u8; 3] {
     }
     color = color.map(|channel| channel * GLOW);
     color[2] *= BLUE;
-    color.map(unorm)
+    let [red, green, blue] = color.map(unorm);
+    u32::from_be_bytes([0, red, green, blue])
 }
 
 /// Mild corner darkening, sampled at the texel center.
@@ -125,9 +252,12 @@ mod tests {
 
     const WHITE: u32 = 0x00ff_ffff;
     const GRAY: u32 = 0x0080_8080;
+    /// Afterglow kept per frame, for red, green and blue.
+    const DECAY: [f32; 3] = [0.55, 0.50, 0.30];
 
     fn center(filter: &mut CrtFilter, frame: &[u32], row: usize) -> u32 {
-        filter.apply(frame)[row * 4 + 2]
+        filter.apply(frame);
+        filter.output()[row * 4 + 2]
     }
 
     /// The filter written out per pixel, without its shortcuts.
@@ -163,26 +293,36 @@ mod tests {
         let mut filter = CrtFilter::new(SIZE.0, SIZE.1);
         let mut glow = vec![[0; 3]; SIZE.0 * SIZE.1];
         let mut state = 1u32;
-        for frame in 0..24 {
+        let mut pixels = Vec::new();
+        for frame in 0..60 {
             let mut color = 0;
-            let pixels: Vec<u32> = (0..SIZE.0 * SIZE.1)
+            let next: Vec<u32> = (0..SIZE.0 * SIZE.1)
                 .map(|_| {
                     state ^= state << 13;
                     state ^= state >> 17;
                     state ^= state << 5;
-                    match frame % 4 {
+                    match frame % 20 {
                         0 => color = state & WHITE,
                         // Runs of one color, as in most guest pictures.
                         1 if state >> 29 == 0 => color = state & WHITE,
                         1 => {}
                         // Black frames leave only the afterglow.
-                        _ => color = 0,
+                        2..=6 => color = 0,
+                        7 => color = state & WHITE,
+                        _ => {}
                     }
                     color
                 })
                 .collect();
+            // The rest repeat one picture until the glow has settled.
+            if frame % 20 <= 7 {
+                pixels = next;
+            }
             let expected = reference(&mut glow, &pixels, SIZE.0, SIZE.1);
-            assert!(filter.apply(&pixels) == expected, "frame {frame} differs");
+            let before = filter.output().to_vec();
+            let changed = filter.apply(&pixels);
+            assert!(filter.output() == expected, "frame {frame} differs");
+            assert_eq!(changed, before != expected, "frame {frame}");
         }
     }
 
@@ -199,7 +339,8 @@ mod tests {
     fn odd_rows_are_darker_than_even_rows() {
         let mut filter = CrtFilter::new(4, 4);
         let frame = [GRAY; 16];
-        let output = filter.apply(&frame).to_vec();
+        filter.apply(&frame);
+        let output = filter.output();
         assert!(output[4 + 1] & 0xff < output[1] & 0xff);
     }
 
