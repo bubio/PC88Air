@@ -1269,6 +1269,13 @@ impl<M: Media> Bus<M> {
         !self.basic.standard_speed_waits()
     }
 
+    /// Whether the WAIT of `address` stays the same until the devices catch up
+    /// (in modes with a `stable_ram_wait`, even after that) or the main CPU
+    /// writes to a port. That of graphics memory follows the retrace.
+    pub(crate) fn is_wait_steady(&self, address: u16) -> bool {
+        address < 0xc000 || !self.graphics_selected()
+    }
+
     pub(crate) fn ram_read_wait(&self) -> u64 {
         u64::from(self.profile.main_cpu_clock == CpuClock::Mhz8)
             + u64::from(self.profile.memory_wait)

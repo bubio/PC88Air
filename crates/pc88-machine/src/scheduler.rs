@@ -628,7 +628,7 @@ impl<M: Media> InPlace<'_, M> {
             BusResponse::Read(*byte)
         };
         if let Some(idle) = watching {
-            idle.observe_plain(cycle, response);
+            idle.observe(cycle, response, false, true);
         }
         Some((response, end))
     }
@@ -662,7 +662,7 @@ impl<M: Media> InPlace<'_, M> {
             let response = BusResponse::Read(self.bus.peek_main(address));
             self.visited.observe(cycle, response);
             if let Some(idle) = &mut self.idle {
-                idle.observe(cycle, response, false);
+                idle.observe(cycle, response, false, true);
             }
             return Some((response, end));
         }
@@ -719,6 +719,12 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
     fn at_loop(&mut self, mut point: LoopPoint) -> Option<LoopSkip> {
         let idle = self.idle.as_deref_mut()?;
         let previous = idle.repeated(&point)?;
+        let start = point.t_states();
+        let period = start - previous.t_states();
+        if period > IdleLoop::MAX_PERIOD {
+            idle.rest();
+            return None;
+        }
         // The devices may have changed since an earlier pass read them.
         let bus = &mut *self.bus;
         let unchanged = idle.inputs().iter().all(|&(port, value)| {
@@ -735,10 +741,8 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
             let until = self.mode.pio.until(self.window).unwrap_or(0);
             until.min(self.window.end)
         };
-        let start = point.t_states();
-        let period = start - previous.t_states();
         let room = u32::try_from(end.saturating_sub(1).saturating_sub(start)).unwrap_or(u32::MAX);
-        let count = u32::try_from(period).map_or(0, |period| room / period);
+        let count = room / period as u32;
         if !unchanged || count == 0 {
             idle.watch(point);
             return None;
@@ -776,13 +780,16 @@ impl<M: Media> InPlace<'_, M> {
 struct IdleLoop {
     /// The point later ones are compared with.
     watched: Option<LoopPoint>,
-    /// Loop points seen since `watched` was set or lost.
-    seen: u8,
+    /// Loop points seen since `watched` was set or lost. It starts below zero
+    /// after `rest`.
+    seen: i8,
     /// Distinct port reads since `watched`.
     inputs: [(u8, u8); Self::MAX_INPUTS],
     input_count: usize,
     /// Reads of the PIO status since `watched`.
     pio_polls: u32,
+    /// The latest opcode fetch read EDh, which may be a prefix.
+    after_ed: bool,
     /// The latest access to the PIO that ran ahead, in T-states.
     pio_at: Option<u64>,
 }
@@ -791,11 +798,23 @@ impl IdleLoop {
     const MAX_INPUTS: usize = 4;
     /// A loop may contain this many backward jumps. It is also how long a
     /// loop with effects waits before it is watched again.
-    const MAX_POINTS: u8 = 8;
+    const MAX_POINTS: i8 = 8;
+    /// How much longer a loop that cannot be skipped waits for that.
+    const REST_POINTS: i8 = 56;
+    /// In T-states. Hardly one more pass of a longer loop would fit before the
+    /// next scanline.
+    const MAX_PERIOD: u64 = 200;
 
     fn clear(&mut self) {
         self.watched = None;
         self.seen = 0;
+    }
+
+    /// Leaves a loop that cannot be skipped alone for longer, since watching
+    /// costs time on every cycle.
+    fn rest(&mut self) {
+        self.clear();
+        self.seen = -Self::REST_POINTS;
     }
 
     fn watch(&mut self, point: LoopPoint) {
@@ -803,6 +822,7 @@ impl IdleLoop {
         self.seen = 0;
         self.input_count = 0;
         self.pio_polls = 0;
+        self.after_ed = false;
     }
 
     fn inputs(&self) -> &[(u8, u8)] {
@@ -815,41 +835,34 @@ impl IdleLoop {
         if repeated.is_none() {
             self.seen += 1;
             if self.seen >= Self::MAX_POINTS {
-                self.watch(*point);
+                if self.watched.is_some() {
+                    self.rest();
+                } else {
+                    self.watch(*point);
+                }
             }
         }
         repeated
     }
 
-    /// Like `observe`, for a memory read whose WAIT stays as it is.
+    /// `unchanged` marks a write that left memory as it was, and `steady` an
+    /// address whose WAIT stays as it is.
     #[inline]
-    fn observe_plain(&mut self, cycle: BusCycle, response: BusResponse) {
-        // C000h and above can be plain RAM too.
-        let cycle = match cycle {
-            BusCycle::OpcodeFetch(_) => BusCycle::OpcodeFetch(0),
-            BusCycle::MemoryRead(_) => BusCycle::MemoryRead(0),
-            other => other,
-        };
-        self.observe(cycle, response, false);
-    }
-
-    /// `unchanged` marks a write that left memory as it was.
-    #[inline]
-    fn observe(&mut self, cycle: BusCycle, response: BusResponse, unchanged: bool) {
+    fn observe(&mut self, cycle: BusCycle, response: BusResponse, unchanged: bool, steady: bool) {
         if self.watched.is_none() {
             return;
         }
         match (cycle, response) {
-            // EI, and possible LD R,A or LD A,R even without ED.
-            (BusCycle::OpcodeFetch(_), BusResponse::Read(0x4f | 0x5f | 0xfb)) => self.clear(),
-            // The WAIT of higher addresses depends on the display.
-            (
-                BusCycle::Internal
-                | BusCycle::OpcodeFetch(0..=0xbfff)
-                | BusCycle::MemoryRead(0..=0xbfff),
-                _,
-            ) => {}
-            (BusCycle::MemoryWrite { address, .. }, _) if unchanged && address < 0xc000 => {}
+            (BusCycle::Internal, _) => {}
+            (BusCycle::OpcodeFetch(_), BusResponse::Read(opcode)) if steady => {
+                // EI, LD R,A and LD A,R.
+                if opcode == 0xfb || (self.after_ed && matches!(opcode, 0x4f | 0x5f)) {
+                    self.clear();
+                }
+                self.after_ed = opcode == 0xed;
+            }
+            (BusCycle::MemoryRead(_), _) if steady => {}
+            (BusCycle::MemoryWrite { .. }, _) if steady && unchanged => {}
             (BusCycle::IoRead(port), BusResponse::Read(value))
                 if is_status_port(port) || port as u8 == PIO_STATUS =>
             {
@@ -883,8 +896,14 @@ fn perform_watched<M: Media>(
     };
     let unchanged = matches!(cycle, BusCycle::MemoryWrite { address, value }
         if bus.already_holds(address, value));
+    let steady = matches!(
+        cycle,
+        BusCycle::OpcodeFetch(address)
+        | BusCycle::MemoryRead(address)
+        | BusCycle::MemoryWrite { address, .. } if bus.is_wait_steady(address)
+    );
     let response = perform(bus, side, request, instruction_started_at);
-    idle.observe(cycle, response, unchanged);
+    idle.observe(cycle, response, unchanged, steady);
     response
 }
 

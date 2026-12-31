@@ -1492,6 +1492,204 @@ fn a_waiting_loop_is_timed_again_when_the_display_changes_its_waits() {
     }
 }
 
+/// A transfer in which each CPU waits for the other's signal, twice a byte.
+struct Transfer(u32);
+
+impl Transfer {
+    /// Where the main CPU runs its part: ROM, RAM, and above C000h, where the
+    /// WAIT can depend on the display.
+    const PLACES: [u16; 4] = [0x0100, 0x9100, 0xc100, 0xf100];
+    /// The interrupt handler reads the PIO's data port and writes to it.
+    const HANDLER: &[u8] = &[
+        0xf5, 0xe5, 0xdb, 0xfc, 0x21, 0xf0, 0x90, 0x86, 0x77, 0xd3, 0xfd, 0x3e, 0x07, 0xd3, 0xe4,
+        0xe1, 0xf1, 0xfb, 0xc9,
+    ];
+
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.0 >> 16) as usize % limit
+    }
+
+    /// Polls the peer's signal until it is `set`.
+    fn wait(&mut self, code: &mut Vec<u8>, base: u16, set: bool) {
+        let start = code.len();
+        code.extend([0xdb, 0xfe]);
+        // Those that test the carry use the other two jumps.
+        let (test, carry): (&[u8], _) = [
+            (&[0xcb, 0x47][..], false),  // BIT 0,A
+            (&[0xe6, 0x01], false),      // AND 1
+            (&[0x0f], true),             // RRCA
+            (&[0x1f], true),             // RRA
+            (&[0x4f, 0xb7, 0x1f], true), // LD C,A / OR A / RRA
+        ][self.below(5)];
+        code.extend(test);
+        let jump = u8::from(set) << 3 | u8::from(carry) << 4;
+        // A set bit clears Z but sets the carry.
+        let jump = if carry { jump ^ 0x08 } else { jump };
+        if self.below(3) == 0 {
+            let [low, high] = (base + start as u16).to_le_bytes();
+            code.extend([0xc2 | jump, low, high]);
+        } else {
+            let back = start as i32 - (code.len() as i32 + 2);
+            code.extend([0x20 | jump, back as u8]);
+        }
+    }
+
+    /// Takes some time, often none.
+    fn delay(&mut self, code: &mut Vec<u8>) {
+        match self.below(6) {
+            0 => code.extend([0x06, 1 + self.below(12) as u8, 0x10, 0xfe]), // DJNZ
+            1 => code.extend([0x06, 200, 0x10, 0xfe]),
+            2 => code.extend([0x00, 0x23, 0x2b]), // NOP / INC HL / DEC HL
+            _ => {}
+        }
+    }
+
+    /// Accesses to the data ports, in some order.
+    fn data(&mut self, code: &mut Vec<u8>) {
+        let read = [0xdb, 0xfc, 0x82, 0x57]; // IN A,(FCh) / ADD A,D / LD D,A
+        let write = [0x7b, 0x3c, 0x5f, 0xd3, 0xfd]; // LD A,E / INC A / LD E,A / OUT
+        if self.below(2) == 0 {
+            code.extend(read);
+            code.extend(write);
+        } else {
+            code.extend(write);
+            self.delay(code);
+            code.extend(read);
+        }
+    }
+
+    /// Sets or clears the bit of port C that the peer reads as bit 0.
+    fn signal(code: &mut Vec<u8>, set: bool) {
+        code.extend([0x3e, 0x08 | u8::from(set), 0xd3, 0xff]);
+    }
+
+    fn main(&mut self) -> Vec<u8> {
+        let base = Self::PLACES[self.below(4)];
+        let mut body = Vec::new();
+        Self::signal(&mut body, true);
+        self.wait(&mut body, base, true);
+        self.data(&mut body);
+        self.delay(&mut body);
+        Self::signal(&mut body, false);
+        self.wait(&mut body, base, false);
+        self.delay(&mut body);
+        // LD A,D / LD (90F8h),A / LD HL,90F9h / INC (HL)
+        body.extend([0x7a, 0x32, 0xf8, 0x90, 0x21, 0xf9, 0x90, 0x34]);
+        let [low, high] = base.to_le_bytes();
+        body.extend([0xc3, low, high]);
+        // LD HL,0100h / LD DE,base / LD BC,0080h / LDIR, then EI or DI.
+        let enable = [0xfb, 0xf3][self.below(2)];
+        assemble(&[
+            (0x00, &[0x31, 0xe0, 0x90, 0xed, 0x56, 0x18, 0x39]),
+            (0x38, &[0x18, 0x26]),
+            (0x40, &[0x21, 0x00, 0x01, 0x11, low, high, 0x01, 0x80, 0x00]),
+            (0x49, &[0xed, 0xb0, enable, 0xc3, low, high]),
+            (0x60, Self::HANDLER),
+            (0x100, &body),
+        ])
+    }
+
+    fn sub(&mut self) -> Vec<u8> {
+        let mut code = Vec::new();
+        self.wait(&mut code, 0, true);
+        self.data(&mut code);
+        self.delay(&mut code);
+        Self::signal(&mut code, true);
+        self.wait(&mut code, 0, false);
+        self.delay(&mut code);
+        Self::signal(&mut code, false);
+        code.extend([0xc3, 0, 0]);
+        code
+    }
+}
+
+#[test]
+fn transfers_between_waiting_cpus_match_single_steps() {
+    let mut random = Transfer(0x88);
+    let modes = [
+        (CpuClock::Mhz4, BasicMode::V2),
+        (CpuClock::Mhz8, BasicMode::V2),
+        (CpuClock::Mhz8, BasicMode::V1Soft),
+    ];
+    for round in 0..60 {
+        let (clock, basic) = modes[round % 3];
+        let (main, sub) = (random.main(), random.sub());
+        // Port A of either side can use a handshake mode, in which the data
+        // ports signal too.
+        let strobed = round % 5 == 4;
+        let ports = [
+            (0xff, if strobed { 0xb1 } else { 0x91 }),
+            (0x64, 0),
+            (0x64, 0xf0),
+            (0x65, 0xff),
+            (0x65, 0x87),
+            (0x68, 4),
+            (0x51, 0x20),
+            (0x31, 0x08),
+            (0xe4, 7),
+            (0xe6, 3), // VRTC and the 600 Hz clock
+        ];
+        println!("round {round}: main {main:02X?} sub {sub:02X?}");
+        let machine = assert_matches_single_steps(
+            &main,
+            &sub,
+            clock,
+            basic,
+            &ports,
+            &[9_999, 60_000, 131_071, 150_000],
+        );
+        let start = with_basic(&main, &sub, clock, basic);
+        let blocks = machine
+            .peek_main_memory(0x90f9)
+            .wrapping_sub(start.peek_main_memory(0x90f9));
+        assert!(strobed || blocks > 2, "{blocks} bytes");
+    }
+}
+
+#[test]
+fn an_interrupt_during_a_wait_for_the_sub_cpu_sees_the_data_of_that_time() {
+    // The main CPU waits for a signal that never comes. The sub CPU keeps
+    // changing the data that the interrupt handler logs at (DE).
+    let main = assemble(&[
+        (0x00, &[0x31, 0xe0, 0x90, 0x11, 0x00, 0x90, 0xed, 0x56]),
+        (0x08, &[0xfb, 0xdb, 0xfe, 0xcb, 0x47, 0x28, 0xfa, 0x76]),
+        (
+            0x38,
+            &[
+                0xf5, 0xdb, 0xfc, 0x12, 0x1c, 0x3e, 0x2a, 0xd3, 0x45, 0x3e, 0x07, 0xd3, 0xe4, 0xf1,
+                0xfb, 0xc9,
+            ],
+        ),
+    ]);
+    let sub = [0x3c, 0xd3, 0xfd, 0x18, 0xfb]; // INC A / OUT (FDh),A / JR
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        // The retrace and the 600 Hz clock, or timer B through the sound chip.
+        for (mask, sound) in [(0x03, 0x80), (0x00, 0x00)] {
+            let ports = [
+                (0xff, 0x91),
+                (0x32, sound),
+                (0x44, 0x26),
+                (0x45, 0xff),
+                (0x44, 0x27),
+                (0x45, 0x2a),
+                (0xe4, 7),
+                (0xe6, mask),
+            ];
+            let machine = assert_matches_single_steps(
+                &main,
+                &sub,
+                clock,
+                BasicMode::V2,
+                &ports,
+                &[60_000, 131_071, 170_000],
+            );
+            let logged = machine.main_cpu().registers.de & 0xff;
+            assert!(logged > 8, "{logged} interrupts, sound mask {sound:02X}");
+        }
+    }
+}
+
 /// Random programs in main RAM, which the CPU may access without decoding the
 /// address, near every edge of the memory map and while ports move those edges.
 struct RandomPrograms(u32);
