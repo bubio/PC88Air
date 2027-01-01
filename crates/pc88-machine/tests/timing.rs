@@ -323,6 +323,38 @@ fn fast_cpu_wait_does_not_speed_up_sub_cpu_or_crtc() {
 }
 
 #[test]
+fn sub_halt_refresh_and_seek_wakeup_match_interleaved_execution() {
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let start = || {
+            // LD A,FEh; LD R,A; EI; HALT; INC DE; HALT.
+            let mut machine = new(
+                &[0x00, 0x18, 0xfd],
+                &[0x3e, 0xfe, 0xed, 0x4f, 0xfb, 0x76, 0x13, 0x76],
+                clock,
+            );
+            for byte in [0x0f, 0, 1] {
+                machine.write_sub_port(0xfb, byte);
+            }
+            machine
+        };
+        let (mut stepped, mut ahead) = (start(), start());
+        for checkpoint in [100, 113, 1191, 8191, 40_000] {
+            while stepped.tick().value() < checkpoint {
+                stepped.step_cpu(Cpu::Main, |_| {}).unwrap();
+            }
+            ahead.run_until(stepped.tick(), |_| {}).unwrap();
+            let expected = stepped.sub_cpu().unwrap();
+            let actual = ahead.sub_cpu().unwrap();
+            assert_eq!(actual.registers, expected.registers);
+            assert_eq!(actual.t_states(), expected.t_states());
+            assert_eq!(actual.halted(), expected.halted());
+            assert_eq!(ahead.sub_irq(), stepped.sub_irq());
+        }
+        assert_eq!(ahead.sub_cpu().unwrap().registers.de, 1);
+    }
+}
+
+#[test]
 fn disk_devices_complete_a_seek_while_both_cpus_are_halted() {
     let mut machine = new(&[0x76], &[0x76], CpuClock::Mhz4);
     machine.run_until(GuestTick::new(8), |_| {}).unwrap();
@@ -771,6 +803,38 @@ fn port_40_loops_see_retrace_and_the_calendar_output_change_on_the_same_read() {
                 assert!(seen.iter().any(|value| value & bit != 0), "{bit:02X}");
             }
         }
+    }
+}
+
+#[test]
+fn ssg_address_selection_and_reads_match_single_steps_around_timer_events() {
+    let ports = [
+        (0x44, 0x24),
+        (0x45, 0xf0), // timer A period
+        (0x44, 0x27),
+        (0x45, 0x15), // start timer A
+        (0x44, 0x07),
+        (0x45, 0x3e), // SSG mixer
+    ];
+    let program = [
+        0x3e, 0x07, 0xd3, 0x44, 0xdb, 0x45, 0x32, 0, 0x90, // mixer readback
+        0x3e, 0x0e, 0xd3, 0x44, 0xdb, 0x45, 0x32, 1, 0x90, // input port
+        0x3e, 0x08, 0xd3, 0x44, 0x3e, 0x0f, 0xd3, 0x45, // volume write
+        0x3e, 0x27, 0xd3, 0x44, 0xdb, 0x44, 0x32, 2, 0x90, // BUSY and timer
+        0xdb, 0x45, 0x32, 3, 0x90, 0xc3, 0, 0, // timer control readback
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let machine = assert_matches_single_steps(
+            &program,
+            &[0xdb, 0xfe, 0x18, 0xfc],
+            clock,
+            BasicMode::V2,
+            &ports,
+            &[97, 301, 791, 8192, 144_134, 201_000],
+        );
+        assert_eq!(machine.peek_main_memory(0x9000), 0x3e);
+        assert_eq!(machine.peek_main_memory(0x9001), 0xff);
+        assert_eq!(machine.peek_main_memory(0x9002) & 1, 1);
     }
 }
 
@@ -1353,6 +1417,24 @@ fn waiting_loops_match_single_steps() {
                 ),
                 (0x0f, &[0xcd, 0x60, 0x00, 0x18, 0xf2]),
                 (0x60, LOG),
+            ]),
+        ),
+        // Fetch both bytes of LD A,R from plain RAM. The loop returns to
+        // the same registers but must still increment (HL) when R matches.
+        (
+            "refresh in RAM",
+            Some(0x9000),
+            assemble(&[
+                // Copy ten bytes to 9100h and jump there with HL = 9000h.
+                (
+                    0x00,
+                    &[0x21, 0x20, 0x00, 0x11, 0x00, 0x91, 0x01, 0x0a, 0x00],
+                ),
+                (0x09, &[0xed, 0xb0, 0x21, 0x00, 0x90, 0xc3, 0x00, 0x91]),
+                (
+                    0x20,
+                    &[0xed, 0x5f, 0xe6, 0x3e, 0x20, 0x01, 0x34, 0xaf, 0x18, 0xf6],
+                ),
             ]),
         ),
         // Interrupts are accepted only in the middle of the loop.

@@ -494,10 +494,15 @@ impl<M: Media> Bus<M> {
             BusCycle::IoRead(port) => {
                 matches!(
                     port as u8,
-                    0x31 | 0x32 | 0x5c | 0x70 | 0x71 | 0xe2 | 0xe3 | 0xe8..=0xef
+                    // Main-bank data reads return latched values. Only the
+                    // extended bank has the advancing ADPCM data port.
+                    0x31 | 0x32 | 0x45 | 0x5c | 0x70 | 0x71 | 0xe2 | 0xe3 | 0xe8..=0xef
                 )
             }
             BusCycle::IoWrite { port, value } => match port as u8 {
+                // Selecting an SSG register only updates the address latch.
+                // FM selections can start BUSY or change the prescaler.
+                0x44 => value <= 0x0f,
                 // The bit that masks the sound IRQ is the interrupt controller's.
                 0x32 => (value & 0x80 != 0) == self.irq.sound_masked(),
                 0x31

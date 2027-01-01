@@ -414,6 +414,44 @@ fn draw_and_run(text: &Text, planes: [u8; 3]) -> Frame {
 }
 
 #[test]
+fn palette_changes_only_invalidate_rows_using_the_color_with_text_hidden() {
+    for monitor in [Monitor::Khz15, Monitor::Khz24] {
+        let mut machine = Text {
+            monitor,
+            ports: &[(0x31, 0x19), (0x53, 1)],
+            ..PLAIN
+        }
+        .machine();
+        for color in 0..8_u8 {
+            draw(
+                &mut machine,
+                u16::from(color),
+                [1, 2, 4].map(|bit| if color & bit == 0 { 0 } else { 0xff }),
+            );
+        }
+        machine.run_frames(2, |_| {}).unwrap();
+        for color in 1..8_u16 {
+            let before = machine.share_frame().unwrap();
+            machine.write_main_port(0x54 + color, 0);
+            machine.run_frames(1, |_| {}).unwrap();
+            let changes = machine.frame_row_changes(before.guest_tick);
+            let after = machine.latest_frame().unwrap();
+            for (y, changed) in changes.into_iter().take(16).enumerate() {
+                assert_eq!(
+                    changed,
+                    y / 2 == usize::from(color),
+                    "{monitor:?} {color} {y}"
+                );
+                assert_eq!(
+                    after.pixels[y * 640],
+                    if changed { 0 } else { before.pixels[y * 640] }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn color_graphics_combine_the_planes_under_the_text() {
     let text = Text {
         rows: &[(b"\x81", &[])],
@@ -715,7 +753,7 @@ fn reused_lines_match_redrawn_ones_after_random_changes() {
                 ..PLAIN
             };
             let (mut reused, mut redrawn) = (text.machine(), text.machine());
-            let mut held = Vec::new();
+            let mut held: Vec<std::sync::Arc<Frame>> = Vec::new();
             let mut lit = 0;
             for frame in 0..150 {
                 let mut changes = Vec::new();
@@ -748,6 +786,17 @@ fn reused_lines_match_redrawn_ones_after_random_changes() {
                     "{monitor:?} {display_mode} frame {frame}: {changes:02X?}"
                 );
                 lit += usize::from(shown.pixels.iter().any(|&pixel| pixel != shown.pixels[0]));
+                if let Some(old) = held.last() {
+                    let changes = reused.frame_row_changes(old.guest_tick);
+                    let before = old.pixels.as_chunks::<640>().0;
+                    let after = shown.pixels.as_chunks::<640>().0;
+                    for (y, changed) in changes.into_iter().enumerate() {
+                        assert!(
+                            changed || before[y] == after[y],
+                            "{monitor:?} frame {frame}, row {y}"
+                        );
+                    }
+                }
                 held.push(shown);
             }
             assert!(lit > 100);

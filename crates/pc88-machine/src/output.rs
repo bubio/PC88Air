@@ -80,6 +80,22 @@ impl<M: Media> Machine<M> {
         self.bus.output.completed.clone()
     }
 
+    /// Rows that may differ from a completed frame on the same timeline.
+    /// The caller must discard this hint across resets and state loads.
+    pub fn frame_row_changes(&self, since: GuestTick) -> [bool; HEIGHT] {
+        let mut changed = [true; HEIGHT];
+        let doubled = self.bus.profile.monitor == Monitor::Khz15;
+        for (y, cached) in self.bus.output.lines.iter().enumerate() {
+            if let Some(line) = cached {
+                changed[y] = line.since > since;
+                if doubled && y % 2 == 0 && line.input.mode != Some(RasterMode::Mono400) {
+                    changed[y + 1] = changed[y];
+                }
+            }
+        }
+        changed
+    }
+
     pub fn frame_ticks(&self) -> u64 {
         self.bus.crtc.frame_ticks()
     }
@@ -214,6 +230,37 @@ impl LineInput {
 }
 
 impl CachedLine {
+    /// With no text overlay, a palette change affects only lines that
+    /// contain a pixel of the changed color. Test 64 pixels at a time.
+    fn same_colors(&self, input: &LineInput) -> bool {
+        if input.mode != Some(RasterMode::Color200 { plane_mask: 7 })
+            || self.input.mode != input.mode
+            || self.input.text_len != 0
+            || input.text_len != 0
+        {
+            return false;
+        }
+        for (index, color) in input.palette.iter().enumerate() {
+            if self.input.palette[index] == *color {
+                continue;
+            }
+            // Complement planes whose bit in the color index is zero.
+            let invert = |bit| if index & bit == 0 { u64::MAX } else { 0 };
+            let (b, r, g) = (invert(1), invert(2), invert(4));
+            let [blue, red, green] = self.planes.each_ref().map(|p| p.as_chunks::<8>().0);
+            for i in 0..WIDTH / 64 {
+                if (u64::from_ne_bytes(blue[i]) ^ b)
+                    & (u64::from_ne_bytes(red[i]) ^ r)
+                    & (u64::from_ne_bytes(green[i]) ^ g)
+                    != 0
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn shows(&self, planes: [&[u8; WIDTH / 8]; 3]) -> bool {
         self.planes.iter().zip(planes).all(|(old, new)| old == new)
     }
@@ -240,13 +287,35 @@ impl PixelPairs {
         }
     }
 
-    /// `raster` holds one pixel's plane bits in each byte.
-    fn draw(&self, raster: &[u64; WIDTH / 8], pixels: &mut [u32; WIDTH]) {
-        for (cell, &source) in pixels.as_chunks_mut::<8>().0.iter_mut().zip(raster) {
-            let [low, high] = [source as u32, (source >> 32) as u32];
-            let sources = [low, low >> 16, high, high >> 16];
-            for (pair, source) in cell.as_chunks_mut::<2>().0.iter_mut().zip(sources) {
-                *pair = self.colors[((source | source >> 5) & 63) as usize];
+    /// Pack the two plane bits of each adjacent pixel pair into bits 0
+    /// and 3 of a byte. Combining three planes yields four pair indices.
+    fn draw(&self, planes: [&[u8; WIDTH / 8]; 3], pixels: &mut [u32; WIDTH]) {
+        const PAIRS: [u32; 256] = {
+            let mut table = [0; 256];
+            let mut byte = 0;
+            while byte < 256 {
+                let mut pair = 0;
+                while pair < 4 {
+                    let bits = (byte as u32 >> (6 - pair * 2)) & 3;
+                    table[byte] |= ((bits >> 1) | ((bits & 1) << 3)) << (pair * 8);
+                    pair += 1;
+                }
+                byte += 1;
+            }
+            table
+        };
+        let [blue, red, green] = planes;
+        for (x, cell) in pixels.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let indices = PAIRS[usize::from(blue[x])]
+                | PAIRS[usize::from(red[x])] << 1
+                | PAIRS[usize::from(green[x])] << 2;
+            for (pair, index) in cell
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(indices.to_le_bytes())
+            {
+                *pair = self.colors[usize::from(index & 63)];
             }
         }
     }
@@ -462,11 +531,12 @@ impl VideoOutput {
         let planes = mode
             .and_then(|_| bus.video.plane_row(source_line % 200))
             .unwrap_or([&[0; WIDTH / 8]; 3]);
-        // The cached line had the same input, so it showed this row as well.
+        // A palette-only change can leave the cached pixels valid. Compare
+        // against the palette that actually produced them until they change.
         let source_changed = bus.video.row_changed(source_line % 200);
         if let Some(previous) = &self.lines[y]
-            && previous.input == input
             && (!source_changed || previous.shows(planes))
+            && (previous.input == input || previous.same_colors(&input))
         {
             if self.drawing_tick.is_some_and(|tick| tick >= previous.since) {
                 return;
@@ -496,24 +566,34 @@ impl VideoOutput {
         };
         let pixels = &mut self.drawing.as_chunks_mut::<WIDTH>().0[y];
         let mut raster = [0; WIDTH / 8];
-        let graphics =
-            mode.is_some_and(|mode| bus.video.raster_cells(source_line, mode, &mut raster));
-        if !graphics || mono {
-            pixels.fill(background);
-        } else {
-            // Color graphics overwrite every pixel.
+        if let Some(RasterMode::Color200 { plane_mask }) = mode {
+            let mut visible = planes;
+            if plane_mask != 7 {
+                for (index, plane) in visible.iter_mut().enumerate() {
+                    if plane_mask & (1 << index) == 0 {
+                        *plane = &[0; WIDTH / 8];
+                    }
+                }
+            }
             pairs.set_palette(palette);
-            pairs.draw(&raster, pixels);
+            pairs.draw(visible, pixels);
+        } else {
+            pixels.fill(background);
+            if let Some(mode) = mode {
+                bus.video.raster_cells(source_line, mode, &mut raster);
+            }
         }
         let cells = pixels.as_chunks_mut::<8>().0.iter_mut();
-        for (column, (cell, source)) in cells.zip(raster).enumerate() {
+        // Monochrome graphics use the attributes even when text is hidden.
+        let columns = if mono || text_len != 0 { WIDTH / 8 } else { 0 };
+        for (column, (cell, source)) in cells.zip(raster).take(columns).enumerate() {
             let x = if wide { column & !1 } else { column };
             let attr = attributes[x];
             let cursor_here = cursor_column.is_some_and(|cx| usize::from(cx) == x);
             let block_cursor = cursor_here && block_cursor_mode;
             let reverse = (attr & 1 != 0) ^ reverse_display ^ block_cursor;
             let color = usize::from(attr >> 5);
-            if graphics && mono {
+            if mono {
                 let ink = palette[color];
                 for (pixel, value) in cell.iter_mut().zip(source.to_le_bytes()) {
                     if (value != 0) ^ reverse {
@@ -677,6 +757,23 @@ fn semigraphics(code: u8, row: usize) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_pairs_match_individual_plane_bits() {
+        let pairs = PixelPairs::new(DIGITAL_COLORS);
+        let mut pixels = [0; WIDTH];
+        for seed in 0..=u8::MAX {
+            let blue = [seed; WIDTH / 8];
+            let red = [seed.rotate_left(2); WIDTH / 8];
+            let green = [seed.rotate_left(4); WIDTH / 8];
+            pairs.draw([&blue, &red, &green], &mut pixels);
+            for (x, pixel) in pixels.iter().enumerate() {
+                let bit = |plane: &[u8]| usize::from((plane[x / 8] >> (7 - x % 8)) & 1);
+                let color = bit(&blue) | bit(&red) << 1 | bit(&green) << 2;
+                assert_eq!(*pixel, DIGITAL_COLORS[color], "byte {seed:02x}, pixel {x}");
+            }
+        }
+    }
 
     #[test]
     fn a_line_repeats_unless_the_edge_of_its_cells_is_drawn() {

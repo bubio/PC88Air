@@ -361,9 +361,10 @@ fn render_loop(
     let creator = canvas.texture_creator();
     let mut fit = false;
     let mut composed = None;
-    let mut crt = CrtFilter::new(WIDTH as usize, HEIGHT as usize);
+    let new_filter = || CrtFilter::new(WIDTH as usize, HEIGHT as usize);
+    let mut crt = controls.crt_filter.then(new_filter);
     let mut refilter = false;
-    let mut changed = [false; HEIGHT as usize];
+
     let mut dropped = Vec::new();
     let mut notice_until = None;
     let mut next_slot = Instant::now();
@@ -605,7 +606,7 @@ fn render_loop(
         // Switching filters redraws the current frame from scratch. The
         // request waits for the next redraw slot, which may be a later pass.
         if std::mem::take(&mut controls.crt_changed) {
-            crt.reset();
+            crt = controls.crt_filter.then(new_filter);
             refilter = true;
             redraw = true;
         }
@@ -621,14 +622,22 @@ fn render_loop(
         // The CRT afterglow keeps fading over identical guest frames.
         let stale = refilter || uploaded.is_none();
         let old = uploaded.as_ref().filter(|old| old.id != update.id);
+        let mut changed = old.map_or([true; HEIGHT as usize], |old| update.rows_to_check(old));
         let pixels = &update.frame.pixels;
-        if controls.crt_filter && (stale || old.is_some()) {
-            crt.apply(pixels, &mut changed);
+        if let Some(crt) = &mut crt {
+            if stale || old.is_some() {
+                let previous = old
+                    .filter(|_| !stale)
+                    .map(|old| old.frame.pixels.as_slice());
+                crt.apply(pixels, previous, &mut changed);
+            } else {
+                changed.fill(false);
+            }
         } else if let Some(old) = old {
             let (rows, _) = pixels.as_chunks::<{ WIDTH as usize }>();
             let (old_rows, _) = old.frame.pixels.as_chunks::<{ WIDTH as usize }>();
             for ((changed, row), old) in changed.iter_mut().zip(rows).zip(old_rows) {
-                *changed = differ(row, old);
+                *changed = *changed && differ(row, old);
             }
         } else {
             changed.fill(false);
@@ -637,11 +646,7 @@ fn render_loop(
             changed.fill(true);
         }
         let spans = spans(&changed);
-        let picture = if controls.crt_filter {
-            crt.output()
-        } else {
-            pixels
-        };
+        let picture = crt.as_ref().map_or(pixels.as_slice(), CrtFilter::output);
         for span in &spans {
             // Not a lock: that copies once more, and with OpenGL ES it sends
             // the whole texture for any part.

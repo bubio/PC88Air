@@ -317,6 +317,32 @@ fn pausing_stops_the_frames_and_drops_queued_audio() {
 }
 
 #[test]
+fn row_hints_require_the_same_frame_even_when_ids_and_ticks_match() {
+    let now = Instant::now();
+    let publish = || PublishedFrame {
+        id: 1,
+        frame: Arc::new(Frame {
+            guest_tick: pc88_machine::GuestTick::new(1),
+            width: 640,
+            height: 400,
+            pixels: Vec::new(),
+        }),
+        changes: None,
+        scheduled: now,
+        deadline: None,
+        started: now,
+        completed: now,
+        published: now,
+    };
+    let previous = publish();
+    let mut next = publish();
+    assert!(next.rows_to_check(&previous).into_iter().all(|row| row));
+    next.changes = Some((Arc::downgrade(&previous.frame), [false; 400]));
+    assert!(!next.rows_to_check(&previous).into_iter().any(|row| row));
+    assert!(next.rows_to_check(&publish()).into_iter().all(|row| row));
+}
+
+#[test]
 fn frames_that_automation_runs_are_published() {
     let storage = FakeStorage::with_disks(&[]);
     let session = storage.open(SessionMode::Paused, [None, None]);

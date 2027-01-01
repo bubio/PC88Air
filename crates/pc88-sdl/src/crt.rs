@@ -28,101 +28,129 @@ const SPAN: usize = 16;
 pub(crate) struct CrtFilter {
     width: usize,
     rows: Vec<Row>,
-    /// The guest frame that the glow last took light from.
-    source: Vec<u32>,
-    /// The glow with the vignette applied. In rows that the vignette leaves
+    /// Emitted light of the last input, reused while only the afterglow changes.
+    light: Vec<u32>,
+    /// The glow with the vignette applied. In spans that the vignette leaves
     /// alone this is the glow itself, quantized to 8 bits per channel like
     /// Bubilator88's RGBA8 persistence texture: slow memory feels a second copy.
     output: Vec<u32>,
-    /// The glow of the rows that the vignette darkens.
-    corner_glow: Vec<u32>,
-    /// How much light the vignette lets through, for [`darken`].
-    vignette: Vec<u32>,
+    /// Only the darkened spans need a separate glow buffer.
+    corners: Vec<Corner>,
     /// Light of the colors seen so far, for even rows and for gaps.
     lights: [Box<Lights>; 2],
 }
 
+struct Corner {
+    glow: [u32; SPAN],
+    factors: [u32; SPAN],
+}
+
 struct Row {
-    /// The vignette leaves the whole row alone; it darkens only the corners.
-    clear: bool,
+    /// The spans between the two corners use the output as their glow buffer.
+    clear: std::ops::Range<usize>,
+    offset: usize,
     /// Spans whose glow may still change with the same source again.
     fading: u64,
 }
 
 impl CrtFilter {
     pub(crate) fn new(width: usize, height: usize) -> Self {
-        let vignette: Vec<f32> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| vignette(x, y, width, height)))
-            .collect();
         assert!(width.is_multiple_of(SPAN) && width / SPAN <= u64::BITS as usize);
-        let rows = vignette
-            .chunks_exact(width)
-            .map(|row| Row {
-                clear: row.iter().all(|&shade| shade == 1.0),
+        let spans = width / SPAN;
+        let mut corners = Vec::new();
+        let mut rows = Vec::with_capacity(height);
+        for y in 0..height {
+            let offset = corners.len();
+            let mut clear = 0..0;
+            for index in 0..spans {
+                let x = index * SPAN;
+                // The radial shade is lightest towards the center of the screen.
+                if vignette(x, y, width, height) == 1.0
+                    && vignette(x + SPAN - 1, y, width, height) == 1.0
+                {
+                    if clear.is_empty() {
+                        clear.start = index;
+                    }
+                    clear.end = index + 1;
+                } else {
+                    corners.push(Corner {
+                        glow: [0; SPAN],
+                        factors: std::array::from_fn(|i| {
+                            darken_factor(vignette(x + i, y, width, height))
+                        }),
+                    });
+                }
+            }
+            rows.push(Row {
+                clear,
+                offset,
                 fading: u64::MAX,
-            })
-            .collect();
+            });
+        }
         Self {
             width,
             rows,
-            source: vec![0; width * height],
+            light: vec![0; width * height],
             output: vec![0; width * height],
-            corner_glow: vec![0; width * height],
-            vignette: vignette.into_iter().map(darken_factor).collect(),
+            corners,
             lights: [false, true].map(|gap| Box::new(Lights::new(gap))),
         }
     }
 
-    /// Forgets the afterglow, so turning the filter on shows no stale ghost.
-    pub(crate) fn reset(&mut self) {
-        self.output.fill(0);
-        self.corner_glow.fill(0);
-        for row in &mut self.rows {
-            row.fading = u64::MAX;
-        }
-    }
-
     /// Filters one `0x00RRGGBB` frame of the size given to [`CrtFilter::new`]
-    /// and marks which rows of the result are `changed`.
+    /// replacing the possible input changes in `changed` with output changes.
     ///
     /// The guest frame is always 400 rows with 200-line modes doubled, so
     /// every odd row is a scanline gap, as in Bubilator88 for both modes.
-    pub(crate) fn apply(&mut self, pixels: &[u32], changed: &mut [bool]) {
+    pub(crate) fn apply(&mut self, pixels: &[u32], previous: Option<&[u32]>, changed: &mut [bool]) {
         let width = self.width;
+        // Testing runs of eight pays off on large repaints, but costs time
+        // on sparse sprites. Keep the first 32K filtered pixels on the simple path.
+        let mut processed = 0;
+        let fresh = previous.is_none();
         let rows = pixels
             .chunks_exact(width)
-            .zip(self.source.chunks_exact_mut(width))
+            .zip(previous.unwrap_or(pixels).chunks_exact(width))
+            .zip(self.light.chunks_exact_mut(width))
             .zip(self.output.chunks_exact_mut(width))
-            .zip(self.corner_glow.chunks_exact_mut(width))
-            .zip(self.vignette.chunks_exact(width))
             .zip(&mut self.rows)
             .zip(changed);
-        for (y, ((((((pixels, source), output), corner_glow), vignette), row), changed)) in
-            rows.enumerate()
-        {
+        for (y, (((((pixels, source), light), output), row), changed)) in rows.enumerate() {
             let fading = std::mem::take(&mut row.fading);
-            if fading == 0 && !differ(source, pixels) {
+            if !fresh && fading == 0 && (!*changed || !differ(source, pixels)) {
                 *changed = false;
                 continue;
             }
             let lights = &mut self.lights[y % 2];
             let (pixels, _) = pixels.as_chunks::<SPAN>();
-            let (source, _) = source.as_chunks_mut::<SPAN>();
+            let (source, _) = source.as_chunks::<SPAN>();
+            let (light, _) = light.as_chunks_mut::<SPAN>();
             let (output, _) = output.as_chunks_mut::<SPAN>();
-            let (corner_glow, _) = corner_glow.as_chunks_mut::<SPAN>();
-            let (vignette, _) = vignette.as_chunks::<SPAN>();
-            for (index, (source, pixels)) in source.iter_mut().zip(pixels).enumerate() {
-                if differ(source, pixels) {
-                    *source = *pixels;
+            for (index, ((source, pixels), lit)) in source.iter().zip(pixels).zip(light).enumerate()
+            {
+                if fresh || (*changed && differ(source, pixels)) {
+                    processed += 1;
+                    *lit = if processed > 2048 {
+                        lights.look_up_runs(pixels)
+                    } else {
+                        pixels.map(|p| lights.one(p))
+                    };
                 } else if fading >> index & 1 == 0 {
                     continue;
                 }
-                let lit = lights.look_up(pixels);
-                if row.clear {
-                    row.fading |= u64::from(fade(&mut output[index], &lit)) << index;
-                } else if fade(&mut corner_glow[index], &lit) {
-                    row.fading |= 1 << index;
-                    darken(&mut output[index], &corner_glow[index], &vignette[index]);
+                if row.clear.contains(&index) {
+                    row.fading |= u64::from(fade(&mut output[index], lit)) << index;
+                } else {
+                    let skipped = if index < row.clear.start {
+                        0
+                    } else {
+                        row.clear.len()
+                    };
+                    let corner = &mut self.corners[row.offset + index - skipped];
+                    if fade(&mut corner.glow, lit) {
+                        row.fading |= 1 << index;
+                        darken(&mut output[index], &corner.glow, &corner.factors);
+                    }
                 }
             }
             *changed = row.fading != 0;
@@ -202,15 +230,30 @@ impl Lights {
         }
     }
 
-    fn look_up(&mut self, pixels: &[u32; SPAN]) -> [u32; SPAN] {
-        pixels.map(|pixel| {
-            let index = pixel >> 15 & 0x1c0 | pixel >> 10 & 0x38 | pixel >> 5 & 7;
-            let entry = &mut self.entries[index as usize];
-            if entry.0 != pixel {
-                *entry = (pixel, emitted(pixel, self.gap));
-            }
-            entry.1
-        })
+    fn look_up_runs(&mut self, pixels: &[u32; SPAN]) -> [u32; SPAN] {
+        let mut out = [0; SPAN];
+        for (run, light) in pixels
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(out.as_chunks_mut::<8>().0)
+        {
+            *light = if !differ(run, &[run[0]; 8]) {
+                [self.one(run[0]); 8]
+            } else {
+                run.map(|p| self.one(p))
+            };
+        }
+        out
+    }
+
+    fn one(&mut self, pixel: u32) -> u32 {
+        let index = pixel >> 15 & 0x1c0 | pixel >> 10 & 0x38 | pixel >> 5 & 7;
+        let entry = &mut self.entries[index as usize];
+        if entry.0 != pixel {
+            *entry = (pixel, emitted(pixel, self.gap));
+        }
+        entry.1
     }
 }
 
@@ -259,7 +302,7 @@ mod tests {
     const DECAY: [f32; 3] = [0.55, 0.50, 0.30];
 
     fn center(filter: &mut CrtFilter, frame: &[u32], row: usize) -> u32 {
-        filter.apply(frame, &mut [false; 4]);
+        filter.apply(frame, None, &mut [true; 4]);
         filter.output()[row * SPAN + 2]
     }
 
@@ -297,6 +340,7 @@ mod tests {
         let mut glow = vec![[0; 3]; SIZE.0 * SIZE.1];
         let mut state = 1u32;
         let mut pixels = Vec::new();
+        let mut previous: Option<Vec<u32>> = None;
         let mut shown = vec![0; SIZE.0 * SIZE.1];
         for frame in 0..60 {
             let mut color = 0;
@@ -328,14 +372,44 @@ mod tests {
                 }
             }
             let expected = reference(&mut glow, &pixels, SIZE.0, SIZE.1);
-            let mut changed = [true; SIZE.1];
-            filter.apply(&pixels, &mut changed);
+            let mut changed = std::array::from_fn::<_, { SIZE.1 }, _>(|y| {
+                let range = y * SIZE.0..(y + 1) * SIZE.0;
+                previous
+                    .as_ref()
+                    .is_none_or(|old| old[range.clone()] != pixels[range])
+            });
+            filter.apply(&pixels, previous.as_deref(), &mut changed);
+            previous = Some(pixels.clone());
             assert!(filter.output() == expected, "frame {frame} differs");
             for (y, expected) in expected.as_chunks::<{ SIZE.0 }>().0.iter().enumerate() {
                 let before = &shown[y * SIZE.0..][..SIZE.0];
                 assert_eq!(changed[y], before != expected, "frame {frame} row {y}");
             }
             shown = expected;
+        }
+    }
+
+    #[test]
+    fn large_repaints_and_unchanged_input_match_the_reference() {
+        let (width, height) = (640, 64);
+        let mut filter = CrtFilter::new(width, height);
+        let mut glow = vec![[0; 3]; width * height];
+        let mut previous: Option<Vec<u32>> = None;
+        for brightness in [WHITE, GRAY, GRAY, 0, 0, 0] {
+            let pixels: Vec<_> = (0..width * height)
+                .map(|i| {
+                    if i % 16 < 8 {
+                        brightness
+                    } else {
+                        brightness ^ (i as u32 & 7)
+                    }
+                })
+                .collect();
+            let expected = reference(&mut glow, &pixels, width, height);
+            let same = previous.as_ref() == Some(&pixels);
+            filter.apply(&pixels, previous.as_deref(), &mut vec![!same; height]);
+            assert!(filter.output() == expected);
+            previous = Some(pixels);
         }
     }
 
@@ -352,7 +426,7 @@ mod tests {
     fn odd_rows_are_darker_than_even_rows() {
         let mut filter = CrtFilter::new(SPAN, 4);
         let frame = [GRAY; 4 * SPAN];
-        filter.apply(&frame, &mut [false; 4]);
+        filter.apply(&frame, None, &mut [true; 4]);
         let output = filter.output();
         assert!(output[SPAN + 1] & 0xff < output[1] & 0xff);
     }
@@ -366,16 +440,8 @@ mod tests {
     #[test]
     fn afterglow_fades_red_slowest() {
         let mut filter = CrtFilter::new(SPAN, 4);
-        filter.apply(&[GRAY; 4 * SPAN], &mut [false; 4]);
+        filter.apply(&[GRAY; 4 * SPAN], None, &mut [true; 4]);
         assert_eq!(center(&mut filter, &[0; 4 * SPAN], 0), 0x004c_4527);
-    }
-
-    #[test]
-    fn reset_drops_the_afterglow() {
-        let mut filter = CrtFilter::new(SPAN, 4);
-        filter.apply(&[WHITE; 4 * SPAN], &mut [false; 4]);
-        filter.reset();
-        assert_eq!(center(&mut filter, &[0; 4 * SPAN], 0), 0);
     }
 
     #[test]

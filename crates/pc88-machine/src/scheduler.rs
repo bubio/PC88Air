@@ -244,7 +244,11 @@ impl Slot {
             };
             if self.pending.is_none() {
                 cpu.set_irq_line(irq(cpu));
-                if let Some(start) = cpu.run_instructions(&mut ahead) {
+                // Sub RAM reads have no side effects. Keep the fetch that
+                // coincides with an FDC event on the ordinary cycle path.
+                if side == Cpu::Sub && cpu.halted() && !ahead.visited.track_steps {
+                    cpu.run_halted(window.end.saturating_sub(1));
+                } else if let Some(start) = cpu.run_instructions(&mut ahead) {
                     self.instruction_started_at = start.t_states;
                     self.instruction_pc = start.pc;
                 }
@@ -581,18 +585,42 @@ impl<M: Media> InPlace<'_, M> {
             if let Some(idle) = &mut self.idle {
                 idle.pio_at = Some(request.completes_at());
             }
-        } else if matches!(request.cycle(), BusCycle::IoWrite { .. }) {
-            // The write may have mapped other memory.
+        } else if let BusCycle::IoWrite { port, .. } = request.cycle()
+            && port as u8 != 0x44
+        {
+            // Selecting a sound register cannot change the memory map.
             self.plain = PlainRam::of(self.bus, self.side, self.visited);
         }
     }
 
-    /// The usual cases of `perform`: internal cycles, and ordinary RAM of the
-    /// main CPU. It leaves every other cycle to `perform_any`.
+    /// Handles internal cycles and plain RAM on either CPU. Other cycles
+    /// fall through to `perform_any`.
     #[inline]
     fn perform_plain(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
         let cycle = request.cycle();
         let first = request.completes_at();
+        // Sub RAM is private and wait-free. A speculative run can restore
+        // CPU state but cannot roll back writes to RAM.
+        if self.side == Cpu::Sub {
+            if first >= self.window.end {
+                return None;
+            }
+            let response = match cycle {
+                BusCycle::OpcodeFetch(address) | BusCycle::MemoryRead(address) => {
+                    BusResponse::Read(self.bus.read_sub(address))
+                }
+                BusCycle::MemoryWrite { address, value }
+                    if self.mode.pio != PioAhead::Speculative =>
+                {
+                    self.bus.write_sub(address, value);
+                    BusResponse::Written
+                }
+                BusCycle::Internal => BusResponse::Written,
+                _ => return None,
+            };
+            self.visit(first);
+            return Some((response, first));
+        }
         let (address, write, wait) = match cycle {
             BusCycle::OpcodeFetch(address) | BusCycle::MemoryRead(address) => {
                 (address, None, self.plain.read_wait)
@@ -613,23 +641,28 @@ impl<M: Media> InPlace<'_, M> {
         {
             return None;
         }
-        let watching = self
-            .idle
-            .as_deref_mut()
-            .filter(|idle| idle.watched.is_some());
-        if watching.is_some() && write.is_some() {
-            return None;
-        }
         let byte = self.bus.plain_byte(address);
         let response = if let Some(value) = write {
-            *byte = value;
+            // An unchanged stack write and a steady RAM read have no
+            // effect on loop detection.
+            if *byte != value {
+                *byte = value;
+                if let Some(idle) = &mut self.idle
+                    && idle.watched.is_some()
+                {
+                    idle.rest();
+                }
+            }
             BusResponse::Written
         } else {
+            if matches!(cycle, BusCycle::OpcodeFetch(_))
+                && let Some(idle) = &mut self.idle
+                && idle.watched.is_some()
+            {
+                idle.opcode(*byte);
+            }
             BusResponse::Read(*byte)
         };
-        if let Some(idle) = watching {
-            idle.observe(cycle, response, false, true);
-        }
         Some((response, end))
     }
 
@@ -796,8 +829,8 @@ struct IdleLoop {
 
 impl IdleLoop {
     const MAX_INPUTS: usize = 4;
-    /// A loop may contain this many backward jumps. It is also how long a
-    /// loop with effects waits before it is watched again.
+    /// Number of backward jumps before watching starts and the maximum
+    /// number of jumps in a loop we recognize.
     const MAX_POINTS: i8 = 8;
     /// How much longer a loop that cannot be skipped waits for that.
     const REST_POINTS: i8 = 56;
@@ -845,6 +878,14 @@ impl IdleLoop {
         repeated
     }
 
+    fn opcode(&mut self, opcode: u8) {
+        // EI, LD R,A and LD A,R.
+        if opcode == 0xfb || (self.after_ed && matches!(opcode, 0x4f | 0x5f)) {
+            self.clear();
+        }
+        self.after_ed = opcode == 0xed;
+    }
+
     /// `unchanged` marks a write that left memory as it was, and `steady` an
     /// address whose WAIT stays as it is.
     #[inline]
@@ -855,11 +896,7 @@ impl IdleLoop {
         match (cycle, response) {
             (BusCycle::Internal, _) => {}
             (BusCycle::OpcodeFetch(_), BusResponse::Read(opcode)) if steady => {
-                // EI, LD R,A and LD A,R.
-                if opcode == 0xfb || (self.after_ed && matches!(opcode, 0x4f | 0x5f)) {
-                    self.clear();
-                }
-                self.after_ed = opcode == 0xed;
+                self.opcode(opcode);
             }
             (BusCycle::MemoryRead(_), _) if steady => {}
             (BusCycle::MemoryWrite { .. }, _) if steady && unchanged => {}
@@ -876,7 +913,9 @@ impl IdleLoop {
                     self.clear();
                 }
             }
-            _ => self.clear(),
+            // Writes that change RAM and other non-repeatable cycles often
+            // recur in busy code. Delay the next probe while running normally.
+            _ => self.rest(),
         }
     }
 }

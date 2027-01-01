@@ -3,7 +3,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -168,11 +168,23 @@ pub enum AudioUpdate {
 pub struct PublishedFrame {
     pub id: u64,
     pub frame: Arc<Frame>,
+    // A weak reference identifies the exact predecessor without keeping its pixels alive.
+    changes: Option<(Weak<Frame>, [bool; 400])>,
     pub scheduled: Instant,
     pub deadline: Option<Instant>,
     pub started: Instant,
     pub completed: Instant,
     pub published: Instant,
+}
+
+impl PublishedFrame {
+    /// Skip comparisons only when the renderer saw the exact previous frame.
+    pub fn rows_to_check(&self, previous: &Self) -> [bool; 400] {
+        match &self.changes {
+            Some((base, rows)) if base.ptr_eq(&Arc::downgrade(&previous.frame)) => *rows,
+            _ => [true; 400],
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -239,6 +251,7 @@ impl Runtime {
             Arc::new(PublishedFrame {
                 id: snapshot.frame_count,
                 frame,
+                changes: None,
                 scheduled: now,
                 deadline: None,
                 started: now,
@@ -618,6 +631,7 @@ fn run_owner<S: RomStorage + MediaStorage>(
                         shared.frame = Some(Arc::new(PublishedFrame {
                             id: snapshot.frame_count,
                             frame,
+                            changes: None,
                             scheduled: now,
                             deadline: None,
                             started: now,
@@ -662,6 +676,10 @@ fn run_owner<S: RomStorage + MediaStorage>(
                 }
                 let previous = session.machine.tick();
                 let started = Instant::now();
+                let base = session
+                    .machine
+                    .share_frame()
+                    .map(|frame| (Arc::downgrade(&frame), frame.guest_tick));
                 let pcm = match session.automatic_frame() {
                     Ok(Some(pcm)) => pcm,
                     Ok(None) => continue,
@@ -671,6 +689,8 @@ fn run_owner<S: RomStorage + MediaStorage>(
                 let Some(frame) = session.machine.share_frame() else {
                     break Some("guest did not publish its completed frame".into());
                 };
+                let changes =
+                    base.map(|(base, tick)| (base, session.machine.frame_row_changes(tick)));
                 let ticks = frame.guest_tick.value() - previous.value();
                 let cadence = Duration::from_secs_f64(ticks as f64 / GUEST_HZ as f64);
                 let snapshot = session.snapshot();
@@ -678,6 +698,7 @@ fn run_owner<S: RomStorage + MediaStorage>(
                 let published = Arc::new(PublishedFrame {
                     id: snapshot.frame_count,
                     frame,
+                    changes,
                     scheduled: due,
                     deadline: Some(due + cadence),
                     started,

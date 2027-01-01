@@ -187,6 +187,24 @@ impl Z80 {
         }
     }
 
+    /// Completes HALT fetches through `limit` on a bus with no WAIT or
+    /// read effects. The caller must keep interrupt lines stable throughout.
+    pub fn run_halted(&mut self, limit: u64) {
+        if self.irq_asserted || self.nmi_pending || !self.halted || !self.at_instruction_boundary()
+        {
+            return;
+        }
+        let count = limit.saturating_sub(self.t_states) / 4;
+        if count == 0 {
+            return;
+        }
+        self.t_states += count * 4;
+        self.registers.r =
+            (self.registers.r & 0x80) | (self.registers.r.wrapping_add(count as u8) & 0x7f);
+        self.inhibit_irq = false;
+        self.q = 0;
+    }
+
     /// Executes an ordinary M1 fetch and as much of its instruction as the
     /// sink accepts. On false, use the regular cycle path (including IRQ/NMI).
     pub fn try_fetch_with<S: CycleSink>(&mut self, sink: &mut S) -> bool {
@@ -845,6 +863,126 @@ mod tests {
             };
             let (blocks, cycles) = (run(true), run(false));
             assert_eq!(blocks, cycles, "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn halted_fetches_match_complete_cycles_through_the_limit() {
+        let initial = Z80 {
+            halted: true,
+            registers: Registers {
+                r: 0xfe,
+                ..Registers::default()
+            },
+            t_states: 11,
+            q: 0x28,
+            ..Z80::default()
+        };
+        for limit in [0, 11, 14, 15, 16, 19, 1043, 1046] {
+            let mut fast = initial.clone();
+            fast.run_halted(limit);
+            let mut stepped = initial.clone();
+            while stepped.t_states() + 4 <= limit {
+                let fetch = stepped.request_cycle().unwrap();
+                stepped
+                    .complete_cycle(fetch, BusResponse::Read(0xff))
+                    .unwrap();
+            }
+            assert_eq!(fast.t_states(), stepped.t_states());
+            assert_eq!(State::from_cpu(&fast), State::from_cpu(&stepped));
+            assert_eq!(fast.request_cycle(), stepped.request_cycle());
+        }
+    }
+
+    #[test]
+    fn halted_fetches_leave_interrupts_and_pending_cycles_to_the_bus() {
+        let halted = Z80 {
+            halted: true,
+            iff1: true,
+            ..Z80::default()
+        };
+        let mut irq = halted.clone();
+        irq.set_irq_line(true);
+        let mut nmi = halted.clone();
+        nmi.set_nmi_line(true);
+        let mut pending = halted;
+        pending.request_cycle().unwrap();
+        for mut cpu in [irq, nmi, pending] {
+            let mut reference = cpu.clone();
+            cpu.run_halted(100);
+            assert_eq!(cpu.t_states(), 0);
+            assert_eq!(cpu.request_cycle(), reference.request_cycle());
+        }
+    }
+
+    #[test]
+    fn instruction_blocks_can_stop_after_every_cycle_of_an_opcode() {
+        struct Trace<'a>(&'a [(BusRequest, BusResponse)]);
+
+        impl CycleSink for Trace<'_> {
+            fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+                let (&(expected, response), rest) = self.0.split_first()?;
+                assert_eq!(request, expected);
+                self.0 = rest;
+                Some((response, request.completes_at()))
+            }
+        }
+
+        for op in 0..=u8::MAX {
+            for af in [0x5500, 0xaaff] {
+                let initial = Z80 {
+                    registers: Registers {
+                        pc: 0xffff,
+                        af,
+                        hl: 0x4012,
+                        r: 0xff,
+                        ..Registers::default()
+                    },
+                    q: 0x28,
+                    wz: 0x1234,
+                    ..Z80::default()
+                };
+                let mut reference = initial.clone();
+                let mut trace = Vec::new();
+                loop {
+                    let request = reference.request_cycle().unwrap();
+                    let response = match request.cycle() {
+                        BusCycle::OpcodeFetch(0xffff) => BusResponse::Read(op),
+                        BusCycle::OpcodeFetch(_) | BusCycle::MemoryRead(_) => {
+                            BusResponse::Read(0xfe)
+                        }
+                        BusCycle::IoRead(_) => BusResponse::Read(0xab),
+                        _ => BusResponse::Written,
+                    };
+                    trace.push((request, response));
+                    let done = reference.complete_cycle(request, response).unwrap();
+                    let mut fast = initial.clone();
+                    let mut sink = Trace(&trace);
+                    fast.run_instructions(&mut sink);
+                    assert!(sink.0.is_empty());
+                    if !done {
+                        let mut suspended = reference.clone();
+                        assert_eq!(
+                            fast.request_cycle().unwrap(),
+                            suspended.request_cycle().unwrap()
+                        );
+                        assert_eq!(
+                            format!("{fast:?}"),
+                            format!("{suspended:?}"),
+                            "opcode {op:02x}"
+                        );
+                    } else {
+                        assert!(fast.at_instruction_boundary());
+                        assert_eq!(fast.t_states(), reference.t_states());
+                        assert_eq!(
+                            State::from_cpu(&fast),
+                            State::from_cpu(&reference),
+                            "opcode {op:02x}"
+                        );
+                        break;
+                    }
+                }
+            }
         }
     }
 
