@@ -775,6 +775,40 @@ fn assert_matches_single_steps(
 }
 
 #[test]
+fn word_reads_at_ram_boundaries_match_single_steps() {
+    // Run in plain RAM, then load across a mapping boundary or the end of memory.
+    for address in [0x83ff_u16, 0x9020, 0xbfff, 0xefff, 0xffff] {
+        let [lo, hi] = address.to_le_bytes();
+        let program = assemble(&[
+            (0, &[0x21, 0x20, 0x00, 0x11, 0x00, 0x91, 0x01, 0x09, 0x00]),
+            (9, &[0xed, 0xb0, 0xc3, 0x00, 0x91]), // LDIR / JP 9100h
+            (0x20, &[0x2a, lo, hi, 0x22, 0x00, 0x90, 0xc3, 0x00, 0x91]),
+        ]);
+        for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+            let ports = if address == 0xbfff {
+                &[(0x5c, 0)][..]
+            } else {
+                &[]
+            };
+            let machine = assert_matches_single_steps(
+                &program,
+                &[],
+                clock,
+                BasicMode::V2,
+                ports,
+                &[647, 729, 1001, 1207, 9999],
+            );
+            for offset in 0..2 {
+                assert_eq!(
+                    machine.peek_main_memory(0x9000 + offset),
+                    machine.peek_main_memory(address.wrapping_add(offset))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn port_40_loops_see_retrace_and_the_calendar_output_change_on_the_same_read() {
     // Log each new value of port 40h with R, which tells the reads apart.
     // Setting the clock first moves its edges off the 600 Hz ones, which

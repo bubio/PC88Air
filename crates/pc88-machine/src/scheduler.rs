@@ -749,6 +749,25 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
             .or_else(|| self.perform_any(request))
     }
 
+    fn read_word(&mut self, address: u16, start: u64) -> Option<(u16, u64)> {
+        // Plain RAM is contiguous, has fixed WAIT and excludes step tracking.
+        // Two data reads leave the idle loop detector unchanged.
+        let high = address.checked_add(1)?;
+        if !self.plain.contains(address)
+            || !self.plain.contains(high)
+            || self.visited.poll.is_some()
+            || start < self.window.bus_free
+        {
+            return None;
+        }
+        let end = start.checked_add(2 * (3 + u64::from(self.plain.read_wait)))?;
+        if end >= self.window.end {
+            return None;
+        }
+        let word = u16::from_le_bytes([*self.bus.plain_byte(address), *self.bus.plain_byte(high)]);
+        Some((word, end))
+    }
+
     fn at_loop(&mut self, mut point: LoopPoint) -> Option<LoopSkip> {
         let idle = self.idle.as_deref_mut()?;
         let previous = idle.repeated(&point)?;

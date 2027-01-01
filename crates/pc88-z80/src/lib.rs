@@ -916,6 +916,40 @@ mod tests {
     }
 
     #[test]
+    fn paired_operand_survives_suspension_between_the_data_reads() {
+        struct Operand;
+
+        impl CycleSink for Operand {
+            fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+                match request.cycle() {
+                    BusCycle::OpcodeFetch(0) => Some((BusResponse::Read(0x2a), 4)), // LD HL,(nn)
+                    BusCycle::MemoryRead(0x9234) => Some((BusResponse::Read(0xcd), 16)),
+                    BusCycle::MemoryRead(0x9235) => None,
+                    other => panic!("unexpected access {other:?}"),
+                }
+            }
+
+            fn read_word(&mut self, address: u16, start: u64) -> Option<(u16, u64)> {
+                match (address, start) {
+                    (1, 4) => Some((0x9234, 12)), // one WAIT per byte
+                    (0x9234, 12) => None,
+                    other => panic!("unexpected word {other:?}"),
+                }
+            }
+        }
+
+        let mut cpu = Z80::default();
+        cpu.run_instructions(&mut Operand);
+        let high = cpu.request_cycle().unwrap();
+        assert_eq!(high.cycle(), BusCycle::MemoryRead(0x9235));
+        assert_eq!(high.started_at(), 16);
+        assert!(cpu.complete_cycle(high, BusResponse::Read(0xab)).unwrap());
+        assert_eq!(cpu.registers.hl, 0xabcd);
+        assert_eq!(cpu.registers.pc, 3);
+        assert_eq!(cpu.t_states(), 19);
+    }
+
+    #[test]
     fn instruction_blocks_can_stop_after_every_cycle_of_an_opcode() {
         struct Trace<'a>(&'a [(BusRequest, BusResponse)]);
 

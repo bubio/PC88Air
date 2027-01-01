@@ -55,6 +55,12 @@ pub trait CycleSink {
     /// to leave the cycle to `request_cycle` and `complete_cycle`.
     fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)>;
 
+    /// Optionally complete two consecutive three-state reads in address order.
+    /// Decline both without side effects if either cycle needs individual handling.
+    fn read_word(&mut self, _address: u16, _start: u64) -> Option<(u16, u64)> {
+        None
+    }
+
     /// Called after a jump to the same or an earlier address. If the CPU has
     /// been at `point` before and nothing it reads can have changed, the sink
     /// may return whole periods of that loop to skip.

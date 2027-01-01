@@ -760,10 +760,24 @@ impl<S: CycleSink> Execute<'_, S> {
     }
 
     fn word(&mut self) -> Pending<u16> {
-        Ok(u16::from_le_bytes([self.byte()?, self.byte()?]))
+        let pc = self.state.reg.pc;
+        let word = self.read_word(pc)?;
+        self.state.reg.pc = pc.wrapping_add(2);
+        Ok(word)
     }
 
     fn read_word(&mut self, address: u16) -> Pending<u16> {
+        if self.replayed == self.responses.len()
+            && let Some((word, end)) = self.sink.read_word(address, *self.t_states)
+        {
+            // A later cycle may suspend this instruction. Replay both reads
+            // individually even when they completed together.
+            self.responses
+                .extend(word.to_le_bytes().map(BusResponse::Read));
+            self.replayed += 2;
+            *self.t_states = end;
+            return Ok(word);
+        }
         Ok(u16::from_le_bytes([
             self.read(address)?,
             self.read(address.wrapping_add(1))?,
