@@ -341,7 +341,7 @@ impl Fdc {
             Phase::DelayedResult { read_tail, .. } => BUSY | if *read_tail { DIO | EXM } else { 0 },
             Phase::Result { .. } => RQM | DIO | BUSY,
         };
-        self.drives
+        self.drives[..CONNECTED_DRIVES]
             .iter()
             .enumerate()
             .fold(status, |status, (unit, drive)| {
@@ -388,19 +388,22 @@ impl Fdc {
             Phase::DelayedResult { at, .. } => Some(*at),
             _ => None,
         };
-        self.drives
-            .iter()
-            .filter_map(|drive| drive.seek.map(|seek| seek.at))
-            .chain(transfer)
-            .min()
-            .map(|at| (at - self.now) as u64)
+        // A disconnected unit reports a seek error immediately. It can
+        // raise an IRQ, but never has a scheduled head movement.
+        let mut next = transfer;
+        for drive in &self.drives[..CONNECTED_DRIVES] {
+            if let Some(seek) = drive.seek {
+                next = Some(next.map_or(seek.at, |at| at.min(seek.at)));
+            }
+        }
+        next.map(|at| (at - self.now) as u64)
     }
 
     /// Advances both spindles and resolves deadlines before the next bus access.
     pub fn advance(&mut self, cycles: u64) {
         self.now += u128::from(cycles);
         let executing = self.executing();
-        for drive in &mut self.drives {
+        for drive in &mut self.drives[..CONNECTED_DRIVES] {
             if let Some(seek) = drive.seek.filter(|seek| seek.at <= self.now) {
                 drive.cylinder = seek.cylinder;
                 drive.interrupt = Some((seek.status, seek.cylinder));

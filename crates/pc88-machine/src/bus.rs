@@ -846,6 +846,9 @@ impl<M: Media> Bus<M> {
     }
 
     pub(crate) fn handle_idle_drives(&mut self, at: GuestTick) {
+        if !self.media.needs_idle_notification() {
+            return;
+        }
         for unit in 0..2 {
             if !self.drive_busy(unit) {
                 self.media.drive_idle(unit, at.value());

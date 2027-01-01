@@ -179,6 +179,29 @@ fn sense_drive_status_reports_track_zero_ready_two_sides_and_protection() {
 }
 
 #[test]
+fn overlapping_seeks_wake_the_cpu_in_deadline_order() {
+    let mut disks = Disks::new();
+    let mut fdc = Fdc::default();
+    command(&mut fdc, &mut disks, &[0x0f, 0, 3]);
+    let last = fdc.cycles_until_event().unwrap();
+    command(&mut fdc, &mut disks, &[0x0f, 1, 1]);
+    let first = fdc.cycles_until_event().unwrap();
+    assert_eq!(last, 3 * first);
+    fdc.advance(first - 1);
+    assert!(!fdc.irq());
+    assert_eq!(fdc.cycles_until_event(), Some(1));
+    fdc.advance(1);
+    assert!(fdc.irq());
+    assert_eq!(sense(&mut fdc, &mut disks), [0x21, 1]);
+    assert!(!fdc.irq());
+    assert_eq!(fdc.cycles_until_event(), Some(last - first));
+    fdc.advance(last - first);
+    assert!(fdc.irq());
+    assert_eq!(sense(&mut fdc, &mut disks), [0x20, 3]);
+    assert_eq!(fdc.cycles_until_event(), None);
+}
+
+#[test]
 fn a_seek_on_an_empty_drive_ends_abnormally_where_it_was() {
     let mut disks = Disks::new();
     disks.ready[1] = false;

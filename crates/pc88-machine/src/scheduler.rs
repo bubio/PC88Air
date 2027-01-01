@@ -188,10 +188,7 @@ impl Slot {
         mode: Ahead,
     ) -> Result<(), RunError> {
         // Neither line changes before the horizon without a port cycle.
-        let line = match side {
-            Cpu::Main => bus.irq.selected().is_some(),
-            Cpu::Sub => bus.fdc.irq(),
-        };
+        let main_irq = side == Cpu::Main && bus.irq.selected().is_some();
         let low_read_wait = bus.stable_ram_wait().then(|| bus.ram_read_wait());
         let mut ahead = InPlace {
             plain: PlainRam::of(bus, side, visited),
@@ -204,7 +201,7 @@ impl Slot {
             mode,
         };
         loop {
-            if side == Cpu::Sub && self.pending.is_none() {
+            if side == Cpu::Sub && self.pending.is_none() && !cpu.halted() {
                 let InPlace { bus, visited, .. } = &mut ahead;
                 let limit = window.end.saturating_sub(1);
                 let step = |t| {
@@ -237,13 +234,13 @@ impl Slot {
                     return Ok(());
                 }
             }
-            let irq = |cpu: &Z80| match side {
-                Cpu::Main => line,
+            let irq = |cpu: &Z80, bus: &Bus<M>| match side {
+                Cpu::Main => main_irq,
                 // The disk firmware receives the IM 0 NOP after entering HALT.
-                Cpu::Sub => cpu.halted() && line,
+                Cpu::Sub => cpu.halted() && bus.fdc.irq(),
             };
             if self.pending.is_none() {
-                cpu.set_irq_line(irq(cpu));
+                cpu.set_irq_line(irq(cpu, ahead.bus));
                 // Sub RAM reads have no side effects. Keep the fetch that
                 // coincides with an FDC event on the ordinary cycle path.
                 if side == Cpu::Sub && cpu.halted() && !ahead.visited.track_steps {
@@ -252,9 +249,11 @@ impl Slot {
                     self.instruction_started_at = start.t_states;
                     self.instruction_pc = start.pc;
                 }
+                // A just-executed HALT can expose the FDC interrupt.
+                self.request(cpu, irq(cpu, ahead.bus), |cpu| {
+                    cpu.try_fetch_with(&mut ahead)
+                })?;
             }
-            // The CPU may have halted just now.
-            self.request(cpu, irq(cpu), |cpu| cpu.try_fetch_with(&mut ahead))?;
             let Some(request) = self.pending else {
                 continue;
             };
