@@ -775,6 +775,37 @@ fn assert_matches_single_steps(
 }
 
 #[test]
+fn stack_writes_match_single_ticks_even_between_bytes() {
+    let program = assemble(&[
+        (0, &[0x31, 0x10, 0x90, 0x01, 0x34, 0x12]), // LD SP,9010h / LD BC,1234h
+        (6, &[0xc5, 0xcd, 0x20, 0x00, 0xff, 0x76]), // PUSH BC / CALL / RST 38h / HALT
+        (0x20, &[0xdd, 0xe5, 0xdd, 0xe1, 0xc9]),    // PUSH IX / POP IX / RET
+        (0x38, &[0xc9]),
+    ]);
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let mut stepped = new(&program, &[], clock);
+        for tick in 1..=240 {
+            let at = GuestTick::new(tick);
+            stepped.run_until(at, |_| {}).unwrap();
+            let mut fast = new(&program, &[], clock);
+            fast.run_until(at, |_| {}).unwrap();
+            assert_eq!(fast.main_cpu().registers, stepped.main_cpu().registers);
+            assert_eq!(fast.main_cpu().t_states(), stepped.main_cpu().t_states());
+            for address in 0x900a..0x9010 {
+                assert_eq!(
+                    fast.peek_main_memory(address),
+                    stepped.peek_main_memory(address),
+                    "{clock:?} at {tick}, {address:04x}"
+                );
+            }
+        }
+        assert!(stepped.main_cpu().halted());
+        assert_eq!(stepped.peek_main_memory(0x900e), 0x34);
+        assert_eq!(stepped.peek_main_memory(0x900f), 0x12);
+    }
+}
+
+#[test]
 fn word_reads_at_ram_boundaries_match_single_steps() {
     // Run in plain RAM, then load across a mapping boundary or the end of memory.
     for address in [0x83ff_u16, 0x9020, 0xbfff, 0xefff, 0xffff] {

@@ -790,6 +790,20 @@ impl<S: CycleSink> Execute<'_, S> {
         self.write(address.wrapping_add(1), high)
     }
 
+    fn finish_push(&mut self, word: u16) -> Pending {
+        let sp = self.state.reg.sp;
+        if self.replayed == self.responses.len()
+            && let Some(end) = self.sink.push_word(sp, word, *self.t_states)
+        {
+            // No cycle follows these writes, so they cannot be replayed.
+            self.state.reg.sp = sp.wrapping_sub(2);
+            *self.t_states = end;
+            return Ok(());
+        }
+        self.idle(1)?;
+        self.push(word)
+    }
+
     fn push(&mut self, word: u16) -> Pending {
         let [high, low] = word.to_be_bytes();
         self.state.reg.sp = self.state.reg.sp.wrapping_sub(1);
@@ -1048,8 +1062,7 @@ impl<S: CycleSink> Execute<'_, S> {
                 let target = self.word()?;
                 self.state.wz = target;
                 if self.state.condition(y) {
-                    self.idle(1)?;
-                    self.push(self.state.reg.pc)?;
+                    self.finish_push(self.state.reg.pc)?;
                     self.jump(target);
                 }
             }
@@ -1059,13 +1072,11 @@ impl<S: CycleSink> Execute<'_, S> {
                 } else {
                     self.state.pair(pair, index)
                 };
-                self.idle(1)?;
-                self.push(value)?;
+                self.finish_push(value)?;
             }
             5 => {
                 let target = self.word()?;
-                self.idle(1)?;
-                self.push(self.state.reg.pc)?;
+                self.finish_push(self.state.reg.pc)?;
                 self.jump(target);
             }
             6 => {
@@ -1073,8 +1084,7 @@ impl<S: CycleSink> Execute<'_, S> {
                 self.state.alu(y, value);
             }
             _ => {
-                self.idle(1)?;
-                self.push(self.state.reg.pc)?;
+                self.finish_push(self.state.reg.pc)?;
                 self.jump(u16::from(y * 8));
             }
         }

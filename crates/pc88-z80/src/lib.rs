@@ -916,6 +916,40 @@ mod tests {
     }
 
     #[test]
+    fn a_call_can_finish_with_a_paired_stack_write_after_its_operand() {
+        struct Call;
+
+        impl CycleSink for Call {
+            fn perform(&mut self, request: BusRequest) -> Option<(BusResponse, u64)> {
+                match request.cycle() {
+                    BusCycle::OpcodeFetch(0) => Some((BusResponse::Read(0xcd), 5)),
+                    BusCycle::OpcodeFetch(0x1234) => None,
+                    other => panic!("unexpected cycle {other:?}"),
+                }
+            }
+
+            fn read_word(&mut self, address: u16, start: u64) -> Option<(u16, u64)> {
+                assert_eq!((address, start), (1, 5));
+                Some((0x1234, 13))
+            }
+
+            fn push_word(&mut self, sp: u16, word: u16, start: u64) -> Option<u64> {
+                assert_eq!((sp, word, start), (0x9100, 3, 13));
+                Some(start + 1 + 2 * (3 + 1))
+            }
+        }
+
+        let mut cpu = Z80::default();
+        cpu.registers.sp = 0x9100;
+        cpu.run_instructions(&mut Call);
+        assert!(cpu.at_instruction_boundary());
+        assert!(cpu.responses.is_empty());
+        assert_eq!(cpu.registers.pc, 0x1234);
+        assert_eq!(cpu.registers.sp, 0x90fe);
+        assert_eq!(cpu.t_states(), 22);
+    }
+
+    #[test]
     fn paired_operand_survives_suspension_between_the_data_reads() {
         struct Operand;
 

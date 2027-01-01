@@ -61,6 +61,12 @@ pub trait CycleSink {
         None
     }
 
+    /// Optionally finish a PUSH, CALL or RST with one internal T-state and
+    /// two three-state writes, high byte first. Decline without side effects.
+    fn push_word(&mut self, _sp: u16, _word: u16, _start: u64) -> Option<u64> {
+        None
+    }
+
     /// Called after a jump to the same or an earlier address. If the CPU has
     /// been at `point` before and nothing it reads can have changed, the sink
     /// may return whole periods of that loop to skip.

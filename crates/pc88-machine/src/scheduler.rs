@@ -767,6 +767,29 @@ impl<M: Media> CycleSink for InPlace<'_, M> {
         Some((word, end))
     }
 
+    fn push_word(&mut self, sp: u16, word: u16, start: u64) -> Option<u64> {
+        let low = sp.checked_sub(2)?;
+        let high = sp - 1;
+        if !self.plain.contains(low)
+            || !self.plain.contains(high)
+            || self.plain.races_dma(low)
+            || self.plain.races_dma(high)
+            || self.visited.poll.is_some()
+            || self.idle.as_ref()?.watched.is_some()
+            || start < self.window.bus_free
+        {
+            return None;
+        }
+        let end = start.checked_add(7 + 2 * u64::from(self.plain.write_wait))?;
+        if end >= self.window.end {
+            return None;
+        }
+        let [hi, lo] = word.to_be_bytes();
+        *self.bus.plain_byte(high) = hi;
+        *self.bus.plain_byte(low) = lo;
+        Some(end)
+    }
+
     fn at_loop(&mut self, mut point: LoopPoint) -> Option<LoopSkip> {
         let idle = self.idle.as_deref_mut()?;
         let previous = idle.repeated(&point)?;
