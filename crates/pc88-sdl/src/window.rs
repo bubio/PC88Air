@@ -364,6 +364,7 @@ fn render_loop(
     let new_filter = || CrtFilter::new(WIDTH as usize, HEIGHT as usize);
     let mut crt = controls.crt_filter.then(new_filter);
     let mut refilter = false;
+    let mut pending: Option<(Arc<PublishedFrame>, StatusBar)> = None;
 
     let mut dropped = Vec::new();
     let mut notice_until = None;
@@ -589,7 +590,16 @@ fn render_loop(
             );
         }
         // Lamps and pause state change without a new guest frame while paused.
-        let (frame, status) = runtime.frame_with_status(StatusBar::from_snapshot);
+        let (mut frame, mut status) = runtime.frame_with_status(StatusBar::from_snapshot);
+        // Recover at most one intervening CRT frame. A reset, a longer gap
+        // or changing the filter always takes the newest picture instead.
+        if let Some((saved, saved_status)) = pending.take()
+            && !controls.crt_changed
+            && frame.as_ref().is_some_and(|latest| latest.follows(&saved))
+        {
+            frame = Some(saved);
+            status = saved_status;
+        }
         if notice_until.is_some_and(|end| Instant::now() >= end) {
             notice_until = None;
             redraw = true;
@@ -659,7 +669,6 @@ fn render_loop(
         }
         refilter = false;
         let frame_id = update.id;
-        uploaded = Some(update);
         // The window already shows a frame that looks like the one before it.
         // It still gets a timing record, but drawing it again would only keep
         // the GPU and the desktop's compositor busy.
@@ -678,6 +687,16 @@ fn render_loop(
                 None => draw(canvas)?,
             }
         }
+        // Present can block for a refresh. Keep the next frame if it has
+        // already arrived, along with the status sampled at the same time.
+        if visible
+            && crt.is_some()
+            && let (Some(next), next_status) = runtime.frame_with_status(StatusBar::from_snapshot)
+            && next.follows(&update)
+        {
+            pending = Some((next, next_status));
+        }
+        uploaded = Some(update);
         let started = Instant::now();
         let success = !visible || canvas.present();
         present(

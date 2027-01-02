@@ -178,10 +178,17 @@ pub struct PublishedFrame {
 }
 
 impl PublishedFrame {
+    /// Frame IDs and ticks can recur after resets or loading a state.
+    pub fn follows(&self, previous: &Self) -> bool {
+        self.changes
+            .as_ref()
+            .is_some_and(|(base, _)| base.as_ptr() == Arc::as_ptr(&previous.frame))
+    }
+
     /// Skip comparisons only when the renderer saw the exact previous frame.
     pub fn rows_to_check(&self, previous: &Self) -> [bool; 400] {
         match &self.changes {
-            Some((base, rows)) if base.ptr_eq(&Arc::downgrade(&previous.frame)) => *rows,
+            Some((_, rows)) if self.follows(previous) => *rows,
             _ => [true; 400],
         }
     }

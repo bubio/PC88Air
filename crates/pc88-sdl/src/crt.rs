@@ -24,16 +24,26 @@ const FADE_BLUE: (u16, u16) = (30, 1228);
 /// rows would be mostly wasted work. A row has a bit for each span in a `u64`.
 const SPAN: usize = 16;
 
+/// Two workers and the renderer leave a core for emulation on the Zero 2 W.
+const BANDS: usize = 3;
+
 /// Filter state; the afterglow carries over from one guest frame to the next.
 pub(crate) struct CrtFilter {
     width: usize,
-    rows: Vec<Row>,
-    /// Emitted light of the last input, reused while only the afterglow changes.
-    light: Vec<u32>,
+    bands: [Band; BANDS],
+    can_split: bool,
     /// The glow with the vignette applied. In spans that the vignette leaves
     /// alone this is the glow itself, quantized to 8 bits per channel like
     /// Bubilator88's RGBA8 persistence texture: slow memory feels a second copy.
     output: Vec<u32>,
+}
+
+// The bands have independent glow and color caches. Only the final
+// texture has to be contiguous for SDL.
+struct Band {
+    rows: Vec<Row>,
+    /// Emitted light of the last input, reused while only the afterglow changes.
+    light: Vec<u32>,
     /// Only the darkened spans need a separate glow buffer.
     corners: Vec<Corner>,
     /// Light of the colors seen so far, for even rows and for gaps.
@@ -56,10 +66,109 @@ struct Row {
 impl CrtFilter {
     pub(crate) fn new(width: usize, height: usize) -> Self {
         assert!(width.is_multiple_of(SPAN) && width / SPAN <= u64::BITS as usize);
+        // Start all bands on an even row to preserve scanline parity.
+        let rows = height.div_ceil(2 * BANDS) * 2;
+        Self {
+            width,
+            can_split: std::thread::available_parallelism().is_ok_and(|n| n.get() >= BANDS),
+            bands: std::array::from_fn(|i| {
+                let range = (i * rows).min(height)..((i + 1) * rows).min(height);
+                Band::new(width, height, range)
+            }),
+            output: vec![0; width * height],
+        }
+    }
+
+    /// Filters one `0x00RRGGBB` frame of the size given to [`CrtFilter::new`]
+    /// replacing the possible input changes in `changed` with output changes.
+    ///
+    /// The guest frame is always 400 rows with 200-line modes doubled, so
+    /// every odd row is a scanline gap, as in Bubilator88 for both modes.
+    pub(crate) fn apply(&mut self, pixels: &[u32], previous: Option<&[u32]>, changed: &mut [bool]) {
+        let width = self.width;
+        let rows = self.bands[0].rows.len();
+        let fresh = previous.is_none();
+        let source = previous.unwrap_or(pixels);
+        let parallel = self.can_split && (fresh || self.busy(pixels, source, changed));
+        let size = width * rows;
+        let mut jobs = self
+            .bands
+            .iter_mut()
+            .zip(pixels.chunks(size))
+            .zip(source.chunks(size))
+            .zip(self.output.chunks_mut(size))
+            .zip(changed.chunks_mut(rows))
+            .map(|((((band, pixels), source), output), changed)| {
+                move || band.apply(width, fresh, pixels, source, output, changed)
+            });
+        if parallel && jobs.len() == BANDS {
+            let mut tasks = std::array::from_fn::<_, BANDS, _>(|_| jobs.next().unwrap());
+            let (local, workers) = tasks.split_last_mut().unwrap();
+            // A failed spawn leaves that band for the renderer after the join.
+            let started = std::thread::scope(|scope| {
+                let mut started = 0;
+                for job in &mut *workers {
+                    if std::thread::Builder::new()
+                        .spawn_scoped(scope, job)
+                        .is_err()
+                    {
+                        break;
+                    }
+                    started += 1;
+                }
+                local();
+                started
+            });
+            for job in &mut workers[started..] {
+                job();
+            }
+        } else {
+            for mut job in jobs {
+                job();
+            }
+        }
+    }
+
+    // Sample the work, never the output. On a 640x400 frame, 48 of 144
+    // samples means roughly a third of the spans need filtering.
+    fn busy(&self, pixels: &[u32], source: &[u32], changed: &[bool]) -> bool {
+        let mut busy = 0;
+        let mut y = 0;
+        for band in &self.bands {
+            for (i, row) in band.rows.iter().enumerate().step_by(24) {
+                if !changed[y + i] && row.fading == 0 {
+                    continue;
+                }
+                for span in (0..self.width / SPAN).step_by(5) {
+                    let start = (y + i) * self.width + span * SPAN;
+                    let range = start..start + SPAN;
+                    if row.fading & (1 << span) != 0
+                        || (changed[y + i] && differ(&pixels[range.clone()], &source[range]))
+                    {
+                        busy += 1;
+                        if busy >= 48 {
+                            return true;
+                        }
+                    }
+                }
+            }
+            y += band.rows.len();
+        }
+        false
+    }
+
+    /// The picture after the last [`CrtFilter::apply`], as `0x00RRGGBB`.
+    pub(crate) fn output(&self) -> &[u32] {
+        &self.output
+    }
+}
+
+impl Band {
+    fn new(width: usize, height: usize, range: std::ops::Range<usize>) -> Self {
         let spans = width / SPAN;
         let mut corners = Vec::new();
-        let mut rows = Vec::with_capacity(height);
-        for y in 0..height {
+        let mut rows = Vec::with_capacity(range.len());
+        for y in range.clone() {
             let offset = corners.len();
             let mut clear = 0..0;
             for index in 0..spans {
@@ -88,31 +197,30 @@ impl CrtFilter {
             });
         }
         Self {
-            width,
             rows,
-            light: vec![0; width * height],
-            output: vec![0; width * height],
+            light: vec![0; width * range.len()],
             corners,
             lights: [false, true].map(|gap| Box::new(Lights::new(gap))),
         }
     }
 
-    /// Filters one `0x00RRGGBB` frame of the size given to [`CrtFilter::new`]
-    /// replacing the possible input changes in `changed` with output changes.
-    ///
-    /// The guest frame is always 400 rows with 200-line modes doubled, so
-    /// every odd row is a scanline gap, as in Bubilator88 for both modes.
-    pub(crate) fn apply(&mut self, pixels: &[u32], previous: Option<&[u32]>, changed: &mut [bool]) {
-        let width = self.width;
+    fn apply(
+        &mut self,
+        width: usize,
+        fresh: bool,
+        pixels: &[u32],
+        source: &[u32],
+        output: &mut [u32],
+        changed: &mut [bool],
+    ) {
         // Testing runs of eight pays off on large repaints, but costs time
         // on sparse sprites. Keep the first 32K filtered pixels on the simple path.
         let mut processed = 0;
-        let fresh = previous.is_none();
         let rows = pixels
             .chunks_exact(width)
-            .zip(previous.unwrap_or(pixels).chunks_exact(width))
+            .zip(source.chunks_exact(width))
             .zip(self.light.chunks_exact_mut(width))
-            .zip(self.output.chunks_exact_mut(width))
+            .zip(output.chunks_exact_mut(width))
             .zip(&mut self.rows)
             .zip(changed);
         for (y, (((((pixels, source), light), output), row), changed)) in rows.enumerate() {
@@ -155,11 +263,6 @@ impl CrtFilter {
             }
             *changed = row.fading != 0;
         }
-    }
-
-    /// The picture after the last [`CrtFilter::apply`], as `0x00RRGGBB`.
-    pub(crate) fn output(&self) -> &[u32] {
-        &self.output
     }
 }
 
@@ -409,6 +512,32 @@ mod tests {
             let same = previous.as_ref() == Some(&pixels);
             filter.apply(&pixels, previous.as_deref(), &mut vec![!same; height]);
             assert!(filter.output() == expected);
+            previous = Some(pixels);
+        }
+    }
+
+    #[test]
+    fn full_screen_transitions_keep_the_glow_and_dirty_rows() {
+        let (width, height) = (640, 400);
+        let mut filter = CrtFilter::new(width, height);
+        filter.can_split = true;
+        let mut glow = vec![[0; 3]; width * height];
+        let mut previous: Option<Vec<u32>> = None;
+        for color in [WHITE, GRAY, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+            let mut pixels = vec![color; width * height];
+            // A sprite straddles each band boundary during a full-screen fade.
+            for y in [134, 268] {
+                pixels[(y - 3) * width..(y + 3) * width].fill(0);
+                pixels[y * width - 1..=y * width].fill(color);
+            }
+            let mut dirty = vec![previous.as_ref() != Some(&pixels); height];
+            let old = glow.clone();
+            let expected = reference(&mut glow, &pixels, width, height);
+            filter.apply(&pixels, previous.as_deref(), &mut dirty);
+            assert!(filter.output() == expected);
+            for (y, (before, after)) in old.chunks(width).zip(glow.chunks(width)).enumerate() {
+                assert_eq!(dirty[y], before != after, "row {y}");
+            }
             previous = Some(pixels);
         }
     }

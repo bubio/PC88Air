@@ -336,8 +336,11 @@ fn row_hints_require_the_same_frame_even_when_ids_and_ticks_match() {
     };
     let previous = publish();
     let mut next = publish();
+    assert!(!next.follows(&previous));
     assert!(next.rows_to_check(&previous).into_iter().all(|row| row));
     next.changes = Some((Arc::downgrade(&previous.frame), [false; 400]));
+    assert!(next.follows(&previous));
+    assert!(!next.follows(&publish()));
     assert!(!next.rows_to_check(&previous).into_iter().any(|row| row));
     assert!(next.rows_to_check(&publish()).into_iter().all(|row| row));
 }
