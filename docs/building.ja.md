@@ -2,7 +2,7 @@
 
 [English](building.md) | 日本語
 
-PC88AirはRustで書かれています。ツールチェーンは `rust-toolchain.toml` でRust 1.100.1に固定しており、rustupを入れておけば最初の `cargo` 実行時に自動で入ります。依存クレートは `Cargo.lock` で固定しているので、`--locked` を付けてビルドしてください。
+PC88AirはRustで書かれています。ツールチェーンは `rust-toolchain.toml` でRust 1.101.0に固定しており、rustupを入れておけば最初の `cargo` 実行時に自動で入ります。依存クレートは `Cargo.lock` で固定しているので、`--locked` を付けてビルドしてください。
 
 SDL3（3.4.22）は、`Cargo.lock` で固定した `sdl3-src` クレートのソースからCMakeで作り（初回のビルドだけ）、実行ファイルに静的リンクします。配布物は実行ファイルとライセンス文書だけで、SDL3を別途入れる必要はありません。
 

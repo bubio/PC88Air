@@ -2,7 +2,7 @@
 
 English | [日本語](building.ja.md)
 
-PC88Air is written in Rust. `rust-toolchain.toml` pins the toolchain to Rust 1.100.1; with rustup installed, the first `cargo` command installs it. `Cargo.lock` pins the dependencies, so build with `--locked`.
+PC88Air is written in Rust. `rust-toolchain.toml` pins the toolchain to Rust 1.101.0; with rustup installed, the first `cargo` command installs it. `Cargo.lock` pins the dependencies, so build with `--locked`.
 
 SDL3 (3.4.22) is built with CMake from the source in the `sdl3-src` crate, pinned in `Cargo.lock` (on the first build only), and linked statically into the executable. A distribution holds only the executable and documents; SDL3 need not be installed.
 
