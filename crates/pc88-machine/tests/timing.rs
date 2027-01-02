@@ -973,6 +973,96 @@ fn timer_loops_writing_text_during_its_dma_match_single_steps() {
     }
 }
 
+#[test]
+fn stack_writes_into_text_during_its_dma_match_single_steps() {
+    // Fill A000h to A7FFh, which holds the text, with a new word each time.
+    let program = [
+        0x31, 0x00, 0xa8, // LD SP,A800h
+        0xc5, 0xc5, 0xc5, 0xc5, 0x03, // loop: PUSH BC four times / INC BC
+        0x21, 0x00, 0x60, 0x39, // LD HL,6000h / ADD HL,SP
+        0x38, 0xf5, // JR C,loop
+        0x18, 0xf0, // JR 0
+    ];
+    let text_dma = [
+        (0x64, 0),
+        (0x64, 0xa0),
+        (0x65, 0xff),
+        (0x65, 0x87),
+        (0x68, 4),
+        (0x51, 0x20),
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for basic in [BasicMode::V2, BasicMode::V1Hard] {
+            let machine = assert_matches_single_steps(
+                &program,
+                &[],
+                clock,
+                basic,
+                &text_dma,
+                &[150_001, 181_003, 210_007, 300_001, 340_009],
+            );
+            assert!(machine.main_cpu().registers.bc > 0x100);
+            assert!(machine.text_dma_bytes().iter().any(|&byte| byte > 1));
+        }
+    }
+}
+
+#[test]
+fn a_retrace_interrupt_after_a_switch_to_more_rows_matches_single_steps() {
+    // In the retrace of 23 rows, 25 rows put the beam back among the active
+    // lines. The next retrace is a few lines away, while the flag of the
+    // earlier one stays set until the next line.
+    let geometry = |rows: u8| {
+        let mut code = vec![0x3e, 0x00, 0xd3, 0x51];
+        for parameter in [0xce, 0x80 | (rows - 1), 0x07, 0xb8, 0x13] {
+            code.extend([0x3e, parameter, 0xd3, 0x50]);
+        }
+        code.extend([0x3e, 0x20, 0xd3, 0x51]);
+        code
+    };
+    let mut body = geometry(23);
+    body.extend([0xdb, 0x40, 0xe6, 0x20, 0x20, 0xfa]); // IN A,(40h) / AND 20h / JR NZ
+    body.extend([0xdb, 0x40, 0xe6, 0x20, 0x28, 0xfa]); // the same with JR Z
+    // LD A,E / ADD A,37 / LD E,A / LD B,A / DJNZ: up to 12 lines
+    body.extend([0x7b, 0xc6, 0x25, 0x5f, 0x47, 0x10, 0xfe]);
+    body.extend(geometry(25));
+    // LD BC,400 / wait: DEC BC / LD A,B / OR C / JR NZ,wait
+    body.extend([0x01, 0x90, 0x01, 0x0b, 0x78, 0xb1, 0x20, 0xfb]);
+    body.extend([0xc3, 0x40, 0x00]); // JP 40h
+    let program = assemble(&[
+        // LD SP,BE00h / IM 1 / LD IX,9000h / EI / JR 40h
+        (
+            0x00,
+            &[
+                0x31, 0x00, 0xbe, 0xed, 0x56, 0xdd, 0x21, 0x00, 0x90, 0xfb, 0x18, 0x34,
+            ],
+        ),
+        (0x38, &[0xc3, 0xc0, 0x00]),
+        (0x40, &body),
+        // Log how far the wait got: PUSH AF / LD (IX+0),C / INC IX
+        // LD A,7 / OUT (E4h),A / POP AF / EI / RET
+        (
+            0xc0,
+            &[
+                0xf5, 0xdd, 0x71, 0x00, 0xdd, 0x23, 0x3e, 0x07, 0xd3, 0xe4, 0xf1, 0xfb, 0xc9,
+            ],
+        ),
+    ]);
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        for basic in [BasicMode::V2, BasicMode::V1Hard] {
+            let machine = assert_matches_single_steps(
+                &program,
+                &[],
+                clock,
+                basic,
+                &[(0xe4, 7), (0xe6, 2)],
+                &[400_009, 800_011, 1_500_007, 3_000_017],
+            );
+            assert!((0x9014..0x9100).contains(&machine.main_cpu().registers.ix));
+        }
+    }
+}
+
 /// Keeps a disk change pending, and records each step that could apply it.
 #[derive(Default)]
 struct IdleLog {
@@ -1939,6 +2029,15 @@ impl RandomPrograms {
         0x00, 0x09, 0x32, 0x40, 0x44, 0x46, 0x51, 0x5c, 0x70, 0xe9, 0xfc, 0xfe,
     ];
 
+    /// CRTC parameters for 20 and 25 rows, and the shortest and longest frames.
+    const GEOMETRIES: [[u8; 5]; 5] = [
+        [0xce, 0x93, 0x69, 0xbe, 0x13],
+        [0xce, 0x98, 0x6f, 0x58, 0x13],
+        [0xce, 0x18, 0x07, 0x38, 0x93],
+        [0x80, 0x00, 0x00, 0x00, 0x00],
+        [0xff, 0x3f, 0x1f, 0xe0, 0x40],
+    ];
+
     fn below(&mut self, limit: usize) -> usize {
         self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (self.0 >> 16) as usize % limit
@@ -1954,6 +2053,16 @@ impl RandomPrograms {
             0..=4 => {
                 let (port, values) = self.pick(&Self::PORTS);
                 code.extend([0x3e, self.pick(values), 0xd3, port]);
+            }
+            5 if self.below(2) == 0 => {
+                // Reset the CRTC in the middle of a frame, and often start it.
+                code.extend([0x3e, 0x00, 0xd3, 0x51]);
+                for parameter in self.pick(&Self::GEOMETRIES) {
+                    code.extend([0x3e, parameter, 0xd3, 0x50]);
+                }
+                if self.below(3) != 0 {
+                    code.extend([0x3e, 0x20, 0xd3, 0x51]);
+                }
             }
             5 | 6 => code.extend([0xdb, self.pick(&Self::INPUTS)]),
             7 => code.extend([0x32, low, high]),  // LD (nn),A
@@ -2110,6 +2219,7 @@ fn random_programs_in_ram_match_single_steps() {
             assert_eq!(fast.text_dma_bytes(), stepped.text_dma_bytes(), "{context}");
             assert_eq!(fast.pending_main_irq(), stepped.pending_main_irq());
             assert!(actual == expected, "{context}");
+            assert!(fast.latest_frame() == stepped.latest_frame(), "{context}");
         }
     }
 }
