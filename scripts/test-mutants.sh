@@ -24,8 +24,10 @@ merge_base="$(git merge-base "$base" HEAD)" || fail "no common commit with $base
 mkdir -p target
 diff=target/mutants.diff
 # Fixed prefixes: cargo-mutants does not read the user's diff settings.
-git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
-    "$merge_base" -- 'core/*.rs' 'app/*.rs' >"$diff"
+# The crates were in crates/ and apps/ up to 1.1.0. Without the old paths and
+# -M, every line of a moved file would count as changed.
+git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ -M \
+    "$merge_base" -- 'core/*.rs' 'app/*.rs' 'crates/*.rs' 'apps/*.rs' >"$diff"
 if [ ! -s "$diff" ]; then
     echo "test-mutants: no Rust changes since $base"
     exit 0
