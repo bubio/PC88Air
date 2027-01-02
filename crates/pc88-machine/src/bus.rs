@@ -486,9 +486,8 @@ impl<M: Media> Bus<M> {
         &mut self.main_ram[usize::from(address)]
     }
 
-    /// Whether this cycle of the main CPU accesses a port whose state only that
-    /// CPU, the next scanline and the frame end see. The other devices need not
-    /// catch up with it.
+    /// These ports can change without first capturing elapsed scanlines
+    /// or advancing the other devices.
     pub(crate) fn is_private_port(&self, cycle: BusCycle) -> bool {
         match cycle {
             BusCycle::IoRead(port) => {
@@ -503,18 +502,8 @@ impl<M: Media> Bus<M> {
                 // Selecting an SSG register only updates the address latch.
                 // FM selections can start BUSY or change the prescaler.
                 0x44 => value <= 0x0f,
-                // The bit that masks the sound IRQ is the interrupt controller's.
-                0x32 => (value & 0x80 != 0) == self.irq.sound_masked(),
-                0x31
-                | 0x34
-                | 0x35
-                | 0x52..=0x5f
-                | 0x70
-                | 0x71
-                | 0x78
-                | 0xe2
-                | 0xe3
-                | 0xe8..=0xef => true,
+                // Mode and palette writes must first capture earlier scanlines.
+                0x34 | 0x35 | 0x5c..=0x5f | 0x70 | 0x71 | 0x78 | 0xe2 | 0xe3 | 0xe8..=0xef => true,
                 _ => false,
             },
             _ => false,
@@ -1048,8 +1037,27 @@ impl<M: Media> Bus<M> {
         // slowly. The remainder is below GUEST_HZ, which fits in `u32`.
         const { assert!(GUEST_HZ <= u32::MAX as u64) };
         let periodic = ((GUEST_HZ - self.clock_600.remainder()) as u32).div_ceil(600);
-        self.crtc
-            .ticks_until_scanline()
+        // Without text transfers or row WAITs, only a change of retrace
+        // affects the CPUs. Keep individual steps for pending media changes.
+        let mut display = self.crtc.ticks_until_scanline();
+        if !track_drives && self.stable_ram_wait() && self.dma_next.is_none() {
+            let geometry = self.crtc.geometry();
+            let line = self.crtc.scanline();
+            // Reprogramming the geometry can leave the retrace flag out
+            // of step until the next line. Each later line lasts at least
+            // the whole-number part of the average line period.
+            if self.crtc.vertical_retrace() == (line >= geometry.active_scanlines()) {
+                let end = if self.crtc.vertical_retrace() {
+                    geometry.total_scanlines()
+                } else {
+                    geometry.active_scanlines()
+                };
+                let more = end.saturating_sub(line + 1);
+                display += u64::from(more)
+                    * (self.crtc.frame_ticks() / u64::from(geometry.total_scanlines()));
+            }
+        }
+        display
             .min(dma)
             .min(if fdc_apart && !track_drives {
                 u64::MAX
@@ -1094,22 +1102,28 @@ impl<M: Media> Bus<M> {
         if self.dma_next.is_some_and(|at| at < tick) {
             self.flush_text_dma(GuestTick::new(tick.value() - 1));
         }
-        if step == self.crtc.ticks_until_scanline()
-            && !self.crtc.vertical_retrace()
-            && self.frames >= self.draw_from_frame
-        {
-            let mut output = std::mem::take(&mut self.output);
-            output.capture(self);
-            self.output = output;
-        }
         let mut frame_start = false;
         let mut retrace = false;
         let mut text_row = None;
-        self.crtc.advance(step, |event| match event {
-            Event::FrameStart => frame_start = true,
-            Event::VerticalRetrace => retrace = true,
-            Event::TextRow(row) => text_row = Some(row),
-        });
+        let mut remaining = step;
+        while remaining != 0 {
+            let line_ticks = self.crtc.ticks_until_scanline();
+            if remaining >= line_ticks
+                && !self.crtc.vertical_retrace()
+                && self.frames >= self.draw_from_frame
+            {
+                let mut output = std::mem::take(&mut self.output);
+                output.capture(self);
+                self.output = output;
+            }
+            let delta = remaining.min(line_ticks);
+            self.crtc.advance(delta, |event| match event {
+                Event::FrameStart => frame_start = true,
+                Event::VerticalRetrace => retrace = true,
+                Event::TextRow(row) => text_row = Some(row),
+            });
+            remaining -= delta;
+        }
         if frame_start {
             self.frames += 1;
             let mut output = std::mem::take(&mut self.output);

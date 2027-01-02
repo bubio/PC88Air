@@ -775,6 +775,39 @@ fn assert_matches_single_steps(
 }
 
 #[test]
+fn repeated_register_steps_match_single_ticks_at_every_fetch() {
+    // Carry survives INC and DEC. Cross the signed overflow and half-carry
+    // boundaries, then let SCF and CCF sample the previous flag result.
+    let code = [
+        0x37, 0x2e, 0x7e, 0x2c, 0x2c, 0x2c, 0x2d, 0x2d, 0x3f, 0x3e, 0xfe, 0x3c, 0x3c, 0x3c, 0x37,
+        0x3d, 0x3d, 0x3d, 0x76,
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let start = || {
+            let mut machine = new(&[0xc3, 0x00, 0x90], &[], clock);
+            for (offset, byte) in code.iter().enumerate() {
+                machine.write_main_memory(0x9000 + offset as u16, *byte);
+            }
+            machine
+        };
+        let mut reference = start();
+        for tick in 1..=210 {
+            let at = GuestTick::new(tick);
+            reference.run_until(at, |_| {}).unwrap();
+            let mut fast = start();
+            fast.run_until(at, |_| {}).unwrap();
+            assert_eq!(
+                fast.main_cpu().registers,
+                reference.main_cpu().registers,
+                "{clock:?} at {tick}"
+            );
+            assert_eq!(fast.main_cpu().t_states(), reference.main_cpu().t_states());
+        }
+        assert!(reference.main_cpu().halted());
+    }
+}
+
+#[test]
 fn stack_writes_match_single_ticks_even_between_bytes() {
     let program = assemble(&[
         (0, &[0x31, 0x10, 0x90, 0x01, 0x34, 0x12]), // LD SP,9010h / LD BC,1234h
@@ -1318,8 +1351,34 @@ fn loading_from_a_disk_matches_single_steps() {
     }
 }
 
-/// Ports that only the main CPU and the display see do not synchronize the
-/// devices, and text DMA holds up only writes to its own block.
+#[test]
+fn palette_changes_after_several_lines_match_short_runs() {
+    // Select the analog palette, then change color zero after each DJNZ loop.
+    let program = [
+        0x3e, 0x20, 0xd3, 0x32, 0x06, 0x60, 0x10, 0xfe, 0x3c, 0xe6, 0x3f, 0xd3, 0x54, 0x18, 0xf5,
+    ];
+    for clock in [CpuClock::Mhz4, CpuClock::Mhz8] {
+        let mut whole = new(&program, &[0x76], clock);
+        let mut short = new(&program, &[0x76], clock);
+        let mut pcm = Vec::new();
+        let mut expected = Vec::new();
+        whole.run_frames(1, |sample| pcm.push(sample)).unwrap();
+        while short.tick() < whole.tick() {
+            let end = short.tick().checked_advance(64).unwrap().min(whole.tick());
+            short
+                .run_until(end, |sample| expected.push(sample))
+                .unwrap();
+        }
+        let frame = whole.latest_frame().unwrap();
+        assert!(frame.pixels.iter().any(|&pixel| pixel != frame.pixels[0]));
+        assert_eq!(frame, short.latest_frame().unwrap());
+        assert_eq!(pcm, expected);
+        assert_eq!(whole.main_cpu().registers, short.main_cpu().registers);
+    }
+}
+
+/// Mix private ports with display changes and writes inside and outside
+/// the text DMA block.
 #[test]
 fn private_ports_and_writes_beside_text_dma_match_single_steps() {
     const STEPS: [&[u8]; 29] = [

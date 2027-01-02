@@ -875,8 +875,7 @@ impl IdleLoop {
     const MAX_POINTS: i8 = 8;
     /// How much longer a loop that cannot be skipped waits for that.
     const REST_POINTS: i8 = 56;
-    /// In T-states. Hardly one more pass of a longer loop would fit before the
-    /// next scanline.
+    /// In T-states. Limit tracking costs when only one scanline is available.
     const MAX_PERIOD: u64 = 200;
 
     fn clear(&mut self) {
@@ -1324,10 +1323,18 @@ impl<M: Media> Machine<M> {
                 let track_drives = deadlines.track_drives;
                 let mut sub_horizon = deadlines.boundary.min(limit);
                 let horizon = sub_horizon.min(deadlines.input_change);
+                // A CRTC write may shorten the frame to the very next line.
+                // Only speculative sub-CPU cycles can be rolled back.
+                let line = bus
+                    .tick
+                    .checked_advance(bus.crtc.ticks_until_scanline())
+                    .ok_or(RunError::Clock)?
+                    .max(*now);
+                sub_horizon = sub_horizon.min(line);
                 // The sub CPU does not see the main CPU's input change, but it
                 // is a step that can apply a disk change.
                 if track_drives {
-                    sub_horizon = horizon;
+                    sub_horizon = sub_horizon.min(horizon);
                 }
                 // The main CPU cannot have changed what the sub CPU read by now.
                 if speculation.as_ref().is_some_and(|s| s.until <= *now) {
@@ -1447,6 +1454,12 @@ impl<M: Media> Machine<M> {
                         }
                     }
                 })();
+                // A rollback also restores the single-line deadline. The
+                // main CPU may already have run beyond it without touching
+                // the display or the peer.
+                if self.sub.is_some() && speculation.is_none() {
+                    deadlines.boundary = deadlines.boundary.min(line);
+                }
                 if let Err(error) = ahead {
                     // Report the devices at the latest time a CPU reached.
                     let reached = |cpu: &Z80, ratio| {
