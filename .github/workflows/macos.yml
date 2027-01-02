@@ -3,11 +3,11 @@ name: macOS CI
 on:
   push:
     paths: &macos_paths
-      - 'apps/**'
+      - 'app/**'
       - 'assets/**'
-      - 'crates/**'
-      - '!apps/**/*.md'
-      - '!crates/**/*.md'
+      - 'core/**'
+      - '!app/**/*.md'
+      - '!core/**/*.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'

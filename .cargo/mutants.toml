@@ -21,7 +21,7 @@ output = "target"
 minimum_test_timeout = 90
 
 # SDL windows and audio devices need a check by eye and ear.
-exclude_globs = ["crates/pc88-sdl/**"]
+exclude_globs = ["app/pc88-sdl/**"]
 
 # Registers are built from bits that do not overlap, where | and ^ are equal.
 # The | to & mutants remain.

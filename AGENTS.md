@@ -59,7 +59,7 @@ Windows 実機の Release ビルドを用いて同じ条件で比較する（MUS
   配布物に SDL3 の版とライセンス表記を含める（MUST）。
 - 実機 ROM・互換 ROM・ゲーム本体はリポジトリと配布物の外で管理する（MUST）。
   例外として、`scripts/games.txt` の自作ゲームは、付属の文書ごと配布物に同梱する（MUST）。
-  自作の起動 ROM（`crates/pc88-machine/src/boot_rom.rs`）は実行ファイルに内蔵してよい。
+  自作の起動 ROM（`core/pc88-machine/src/boot_rom.rs`）は実行ファイルに内蔵してよい。
   実機 ROM・互換 ROM のコードを写してはならない（MUST NOT）。
   互換 ROM は作者の配布ページへ案内し、アプリからの自動取得やミラー配布は行わない（MUST NOT）。
 - 再配布条件を確認した代替フォントと自作の代替リズム素材を同梱する（MUST）。

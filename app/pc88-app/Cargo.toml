@@ -12,7 +12,7 @@ flate2 = "=1.1.11"
 sha2 = "=0.10.9"
 png = "0.18"
 encoding_rs = "0.8"
-pc88-machine = { path = "../pc88-machine" }
+pc88-machine = { path = "../../core/pc88-machine" }
 
 [dev-dependencies]
 pc88-storage = { path = "../pc88-storage" }

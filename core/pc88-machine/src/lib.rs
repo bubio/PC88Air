@@ -22,7 +22,9 @@ pub use pc88_opna::{PcmSample, RhythmVoice, SoundChip};
 pub use pc88_rtc::Calendar;
 pub use pc88_time::GuestTick;
 pub use pc88_z80::{Registers, disassemble::DisassembledInstruction};
-pub use profile::{BasicMode, CpuClock, GUEST_HZ, MachineProfile, Monitor, RomSet, SUB_CPU_HZ};
+pub use profile::{
+    BasicMode, CpuClock, GUEST_HZ, MachineProfile, Monitor, RomSet, SUB_CPU_HZ, SUBSTITUTE_KANJI,
+};
 pub use scheduler::{Cpu, RunError};
 pub use watch::{MemoryLocation, MemoryRegion, WatchHit, WatchSpace, WriteWatch};
 

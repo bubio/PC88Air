@@ -100,9 +100,9 @@ PC-8801のBIOS ROMだけは同梱できません。同梱のゲームは内蔵�
 
 ## ライセンス
 
-PC88Air本体、[アプリアイコン](assets/AppIcon.png)、自作の8×8 ANKフォント、[リズム音源6点](crates/pc88-storage/assets/rhythm)は [MIT License](LICENSE) で配布します。
+PC88Air本体、[アプリアイコン](assets/AppIcon.png)、自作の8×8 ANKフォント、[リズム音源6点](app/pc88-storage/assets/rhythm)は [MIT License](LICENSE) で配布します。
 
-東雲フォント由来の漢字と8×16の代替グリフには[東雲フォントのライセンス](crates/pc88-machine/assets/Shinonome-LICENSE.txt)が適用されます。SDL3とRustの依存クレートのライセンスは、配布物の `licenses/` と `THIRD-PARTY-LICENSES.txt` にあります。
+東雲フォント由来の漢字と8×16の代替グリフには[東雲フォントのライセンス](core/pc88-machine/assets/Shinonome-LICENSE.txt)が適用されます。SDL3とRustの依存クレートのライセンスは、配布物の `licenses/` と `THIRD-PARTY-LICENSES.txt` にあります。
 
 同梱のゲームは無料ですが、利用条件は別です。ディスクイメージは営利目的で使えません。再配布するときは、各ゲームのフォルダーにある文書も一緒に渡してください。
 

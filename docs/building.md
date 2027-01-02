@@ -92,7 +92,7 @@ After replacing the original image, `assets/AppIcon.png` (1024×1024), run `./sc
 ./scripts/package-windows.ps1
 ```
 
-`build-windows.ps1` builds with profile-guided optimization (PGO) and links SDL and the C runtime statically. It builds a training workload that needs no ROM (`crates/pc88-app/examples/pgo_train.rs`) with instrumentation, runs it, and uses the resulting profile (`target\pgo\<target>\pc88air.profdata`) for the real build. `llvm-profdata`, which merges the profiles, is installed by rustup as the `llvm-tools` component in `rust-toolchain.toml`. PGO does not change the results of the emulation. The script then checks that the executable does not depend on DLLs (VCRUNTIME, SDL3), the embedded version information, and `--sdl-smoke-test`.
+`build-windows.ps1` builds with profile-guided optimization (PGO) and links SDL and the C runtime statically. It builds a training workload that needs no ROM (`app/pc88-app/examples/pgo_train.rs`) with instrumentation, runs it, and uses the resulting profile (`target\pgo\<target>\pc88air.profdata`) for the real build. `llvm-profdata`, which merges the profiles, is installed by rustup as the `llvm-tools` component in `rust-toolchain.toml`. PGO does not change the results of the emulation. The script then checks that the executable does not depend on DLLs (VCRUNTIME, SDL3), the embedded version information, and `--sdl-smoke-test`.
 
 `package-windows.ps1` makes `dist\pc88air-<version>-windows-<arch>.zip`. As on Linux, the files in the ZIP are in a folder named `pc88air-<version>-windows-<arch>`. It fails if the output folder holds anything but the expected files.
 
@@ -203,9 +203,9 @@ scripts/test-mutants.sh dev -j3  # arguments after the first go to cargo-mutants
 
 It runs the tests of the changed crates and of `pc88-machine`, `pc88-app` and `pc88-mcp`. The results are in `target/mutants.out/`, with the missed mutants in `missed.txt`. Exit code 2 means some mutants were missed, and 3 means some timed out. Some missed mutants do not change the behavior at all, so check them one by one.
 
-Broken code can keep allocating memory, so a test process that exceeds 1 GB is stopped and counted as a caught mutant (on Linux, 4 GB of address space). This does not cover other processes that a test starts, which only the tests of `apps/pc88air` do.
+Broken code can keep allocating memory, so a test process that exceeds 1 GB is stopped and counted as a caught mutant (on Linux, 4 GB of address space). This does not cover other processes that a test starts, which only the tests of `app/pc88air` do.
 
-The settings are in `.cargo/mutants.toml`. To check a whole crate, run cargo-mutants directly, as in `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine`. If the diff includes `apps/pc88air`, SDL is rebuilt in a temporary folder for each parallel job (`-j`), which takes a few minutes more.
+The settings are in `.cargo/mutants.toml`. To check a whole crate, run cargo-mutants directly, as in `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine`. If the diff includes `app/pc88air`, SDL is rebuilt in a temporary folder for each parallel job (`-j`), which takes a few minutes more.
 
 ## CI
 

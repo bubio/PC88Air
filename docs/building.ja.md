@@ -92,7 +92,7 @@ cargo install cargo-about --version 0.9.3 --locked --features cli
 ./scripts/package-windows.ps1
 ```
 
-`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`crates/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして実行し、得たプロファイル（`target\pgo\<target>\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
+`build-windows.ps1` は、プロファイルに基づく最適化（PGO）でビルドし、SDLとCランタイムを静的リンクします。ROMを使わない学習用の負荷（`app/pc88-app/examples/pgo_train.rs`）を計測付きでビルドして実行し、得たプロファイル（`target\pgo\<target>\pc88air.profdata`）を使って本番をビルドします。プロファイルの結合に使う `llvm-profdata` は、`rust-toolchain.toml` の `llvm-tools` コンポーネントとしてrustupが入れます。エミュレーションの結果は変わりません。実行ファイルがDLL（VCRUNTIME、SDL3）に依存しないことと、埋め込んだバージョン情報、`--sdl-smoke-test` を確認します。
 
 `package-windows.ps1` は `dist\pc88air-<version>-windows-<arch>.zip` を作ります。ZIPの中では、Linuxと同じく `pc88air-<version>-windows-<arch>` フォルダーにファイルをまとめます。出力フォルダーに決まったファイル以外があると失敗します。
 
@@ -203,9 +203,9 @@ scripts/test-mutants.sh dev -j3  # 2番目以降はcargo-mutantsの引数
 
 変更したクレートと、`pc88-machine`、`pc88-app`、`pc88-mcp` のテストを使います。結果は `target/mutants.out/` に残り、見逃しの一覧は `missed.txt` です。終了コードの2は見逃し、3はタイムアウトがあることを示します。見逃しには、壊しても動作が変わらないものも混ざるので、1つずつ確かめてください。
 
-壊したコードがメモリを取り続けることがあるので、1GBを超えたテストのプロセスは止め、見つかった変異として数えます（Linuxではアドレス空間4GB）。テストが起動した別のプロセスには効きません。該当するのは `apps/pc88air` のテストだけです。
+壊したコードがメモリを取り続けることがあるので、1GBを超えたテストのプロセスは止め、見つかった変異として数えます（Linuxではアドレス空間4GB）。テストが起動した別のプロセスには効きません。該当するのは `app/pc88air` のテストだけです。
 
-設定は `.cargo/mutants.toml` です。クレート全体は `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine` のように直接調べます。差分に `apps/pc88air` の変更があると、並列数（`-j`）の分だけ一時フォルダーでSDLを作り直すので、数分長くかかります。
+設定は `.cargo/mutants.toml` です。クレート全体は `cargo mutants -p pc88-irq --test-package pc88-irq,pc88-machine` のように直接調べます。差分に `app/pc88air` の変更があると、並列数（`-j`）の分だけ一時フォルダーでSDLを作り直すので、数分長くかかります。
 
 ## CI
 

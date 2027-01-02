@@ -70,10 +70,10 @@ test -s "$contents/Resources/AppIcon.icns" || fail 'missing app icon'
 cp docs/manual.md "$package/MANUAL.md"
 cp docs/manual.ja.md "$package/MANUAL.ja.md"
 cp LICENSE "$package/LICENSE"
-cp crates/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
+cp core/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
 # cargo-about lists the crates linked for this target and fails on a license
 # that about.toml does not accept.
-cargo about generate --locked --fail --manifest-path apps/pc88air/Cargo.toml \
+cargo about generate --locked --fail --manifest-path app/pc88air/Cargo.toml \
     --target "$target" --output-file "$package/THIRD-PARTY-LICENSES.txt" about.hbs ||
     fail 'cargo-about could not list the third-party licenses; check about.toml'
 

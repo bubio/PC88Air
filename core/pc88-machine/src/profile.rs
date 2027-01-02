@@ -12,7 +12,8 @@ pub const EXTENSION_CAPACITY: usize = 0x2000;
 pub const FONT_CAPACITY: usize = 0x0800;
 
 pub(crate) const BUILTIN_ANK: &[u8; FONT_CAPACITY] = include_bytes!("../assets/ank.bin");
-pub(crate) const KANJI: [&[u8]; 2] = [
+/// Built-in contents of `KANJI1.ROM` and `KANJI2.ROM`, for when they are missing.
+pub const SUBSTITUTE_KANJI: [&[u8]; 2] = [
     include_bytes!("../assets/kanji1.bin"),
     include_bytes!("../assets/kanji2.bin"),
 ];
@@ -115,6 +116,6 @@ mod tests {
 
     #[test]
     fn kanji_rom_holds_the_same_ank_glyphs() {
-        assert_eq!(KANJI[0][0x1000..0x1800], BUILTIN_ANK[..]);
+        assert_eq!(SUBSTITUTE_KANJI[0][0x1000..0x1800], BUILTIN_ANK[..]);
     }
 }

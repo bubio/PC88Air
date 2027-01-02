@@ -24,7 +24,7 @@ use crate::compat_disk::CompatDisk;
 use crate::ext_ram::ExtRam;
 use crate::profile::{
     BASIC_CAPACITY, BUILTIN_ANK, BasicMode, CpuClock, EXTENSION_CAPACITY, FONT_CAPACITY, GUEST_HZ,
-    KANJI, MachineProfile, Monitor, RomSet,
+    MachineProfile, Monitor, RomSet, SUBSTITUTE_KANJI,
 };
 
 const BASE_RATIO: ClockRatio = ClockRatio::new(1, NonZeroU64::MIN.saturating_add(1));
@@ -601,7 +601,7 @@ impl<M: Media> Bus<M> {
 
     fn read_kanji(&self, level: usize, left: bool) -> u8 {
         let rom = if self.roms.kanji[level].is_empty() {
-            KANJI[level]
+            SUBSTITUTE_KANJI[level]
         } else {
             self.roms.kanji[level].as_slice()
         };

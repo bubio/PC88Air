@@ -29,7 +29,8 @@ pub use media::MediaCompletion;
 pub use observe::StatusObservation;
 pub use pc88_machine::{
     BasicMode, Calendar, Cpu, CpuClock, Frame, GUEST_HZ, GuestTick, Key, MemoryLocation,
-    MemoryRegion, MountStatus, PCM_RATE_HZ, PcmBlock, SoundChip, WatchHit, WatchSpace, WriteWatch,
+    MemoryRegion, MountStatus, PCM_RATE_HZ, PcmBlock, SUBSTITUTE_KANJI, SoundChip, WatchHit,
+    WatchSpace, WriteWatch,
 };
 pub use runtime::{
     AudioUpdate, AutomationConnection, DriveReservation, HostedSession, MediaImage, PublishedFrame,

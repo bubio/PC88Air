@@ -7,13 +7,13 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-pc88-app = { path = "../../crates/pc88-app" }
-pc88-mcp = { path = "../../crates/pc88-mcp", features = ["loopback"] }
-pc88-storage = { path = "../../crates/pc88-storage" }
-pc88-sdl = { path = "../../crates/pc88-sdl" }
+pc88-app = { path = "../pc88-app" }
+pc88-mcp = { path = "../pc88-mcp", features = ["loopback"] }
+pc88-storage = { path = "../pc88-storage" }
+pc88-sdl = { path = "../pc88-sdl" }
 
 [dev-dependencies]
-pc88-machine = { path = "../../crates/pc88-machine" }
+pc88-machine = { path = "../../core/pc88-machine" }
 serde_json = "1"
 
 [target.'cfg(windows)'.dependencies]

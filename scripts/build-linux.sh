@@ -30,7 +30,7 @@ command -v readelf >/dev/null || fail 'readelf is required (binutils)'
 sdl_license="$(scripts/sdl-license.sh)"
 
 # Profile-guided optimization: an instrumented build of the ROM-less training
-# load (crates/pc88-app/examples/pgo_train.rs) records which branches the
+# load (app/pc88-app/examples/pgo_train.rs) records which branches the
 # emulation takes, and the shipped build is optimized with that profile. Guest
 # output is unchanged; only the machine code differs.
 host="$(rustc -vV | sed -n 's/^host: //p')"
@@ -61,11 +61,11 @@ cp "target/$target/release/pc88air" "$package/"
 sed 's/(manual\.ja\.md)/(MANUAL.ja.md)/' docs/manual.md >"$package/MANUAL.md"
 sed 's/(manual\.md)/(MANUAL.md)/' docs/manual.ja.md >"$package/MANUAL.ja.md"
 cp LICENSE "$package/LICENSE"
-cp crates/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
+cp core/pc88-machine/assets/Shinonome-LICENSE.txt "$package/licenses/"
 cp "$sdl_license" "$package/licenses/SDL3-LICENSE.txt"
 # cargo-about lists the crates linked for this target and fails on a license
 # that about.toml does not accept.
-cargo about generate --locked --fail --manifest-path apps/pc88air/Cargo.toml \
+cargo about generate --locked --fail --manifest-path app/pc88air/Cargo.toml \
     --target "$target" --output-file "$package/THIRD-PARTY-LICENSES.txt" about.hbs ||
     fail 'cargo-about could not list the third-party licenses; check about.toml'
 

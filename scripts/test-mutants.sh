@@ -25,7 +25,7 @@ mkdir -p target
 diff=target/mutants.diff
 # Fixed prefixes: cargo-mutants does not read the user's diff settings.
 git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ \
-    "$merge_base" -- 'crates/*.rs' 'apps/*.rs' >"$diff"
+    "$merge_base" -- 'core/*.rs' 'app/*.rs' >"$diff"
 if [ ! -s "$diff" ]; then
     echo "test-mutants: no Rust changes since $base"
     exit 0
@@ -36,7 +36,7 @@ fi
 # it, and its tests would build SDL in the scratch copy.
 packages="$({
     printf '%s\n' pc88-machine pc88-app pc88-mcp
-    sed -nE 's#^\+\+\+ b/(crates|apps)/([^/]+)/.*#\2#p' "$diff" | sed '/^pc88-sdl$/d'
+    sed -nE 's#^\+\+\+ b/(core|app)/([^/]+)/.*#\2#p' "$diff" | sed '/^pc88-sdl$/d'
 } | sort -u | paste -sd, -)"
 
 exec cargo mutants --in-diff "$diff" --test-package "$packages" "$@"

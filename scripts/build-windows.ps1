@@ -46,7 +46,7 @@ try {
     $sdlLicense = Get-SdlLicense
 
     # Profile-guided optimization: an instrumented build of the ROM-less
-    # training load (crates/pc88-app/examples/pgo_train.rs) records which
+    # training load (app/pc88-app/examples/pgo_train.rs) records which
     # branches the emulation takes, and the shipped build is optimized with
     # that profile. Guest output is unchanged; only the machine code differs.
     # llvm-profdata comes with the host's toolchain, not with the target.
@@ -114,11 +114,11 @@ try {
         Copy-Item -LiteralPath 'docs/manual.md' -Destination (Join-Path $stage 'MANUAL.md')
         Copy-Item -LiteralPath 'docs/manual.ja.md' -Destination (Join-Path $stage 'MANUAL.ja.md')
         Copy-Item -LiteralPath 'LICENSE' -Destination $stage
-        Copy-Item -LiteralPath 'crates/pc88-machine/assets/Shinonome-LICENSE.txt' -Destination (Join-Path $stage 'licenses')
+        Copy-Item -LiteralPath 'core/pc88-machine/assets/Shinonome-LICENSE.txt' -Destination (Join-Path $stage 'licenses')
         # cargo-about lists the crates linked for this target and fails on a
         # license that about.toml does not accept. The text depends on its version.
         Invoke-Native 'cargo-about (check about.toml)' {
-            cargo about generate @buildOptions --fail --manifest-path apps/pc88air/Cargo.toml `
+            cargo about generate @buildOptions --fail --manifest-path app/pc88air/Cargo.toml `
                 --target $Pc88Target --output-file (Join-Path $stage 'THIRD-PARTY-LICENSES.txt') about.hbs
         }
 

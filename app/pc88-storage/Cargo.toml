@@ -8,8 +8,8 @@ publish.workspace = true
 
 [dependencies]
 pc88-app = { path = "../pc88-app" }
-pc88-d88 = { path = "../pc88-d88" }
-pc88-machine = { path = "../pc88-machine" }
+pc88-d88 = { path = "../../core/pc88-d88" }
+pc88-machine = { path = "../../core/pc88-machine" }
 sha2 = "=0.10.9"
 
 [target.'cfg(windows)'.dependencies]

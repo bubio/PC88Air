@@ -100,9 +100,9 @@ The next time, just start PC88Air: it picks up where you left off. `Ctrl+F11` op
 
 ## License
 
-PC88Air, its [icon](assets/AppIcon.png), its 8×8 ANK font and its [six rhythm samples](crates/pc88-storage/assets/rhythm) are released under the [MIT License](LICENSE).
+PC88Air, its [icon](assets/AppIcon.png), its 8×8 ANK font and its [six rhythm samples](app/pc88-storage/assets/rhythm) are released under the [MIT License](LICENSE).
 
-The kanji and the 8×16 substitute glyphs come from the Shinonome fonts and are under the [Shinonome font license](crates/pc88-machine/assets/Shinonome-LICENSE.txt). The licenses of SDL3 and the Rust crates are in each distribution, in `licenses/` and `THIRD-PARTY-LICENSES.txt`.
+The kanji and the 8×16 substitute glyphs come from the Shinonome fonts and are under the [Shinonome font license](core/pc88-machine/assets/Shinonome-LICENSE.txt). The licenses of SDL3 and the Rust crates are in each distribution, in `licenses/` and `THIRD-PARTY-LICENSES.txt`.
 
 The bundled games are free but have terms of their own: their disk images are not for commercial use, and the documents in each game's folder must stay with them.
 

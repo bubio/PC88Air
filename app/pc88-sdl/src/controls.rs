@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use encoding_rs::SHIFT_JIS;
 use pc88_app::{
     AudioBuffer, BasicMode, BootConfig, BootPatch, BootSource, CpuClock, Drive, ExtRamSize,
-    InitialDisk, MediaImage, Reset, Runtime, RuntimeRequest, Volume,
+    InitialDisk, MediaImage, Reset, Runtime, RuntimeRequest, SUBSTITUTE_KANJI, Volume,
 };
 use sdl3::dialog::{DialogError, DialogFileFilter, show_open_file_dialog};
 use sdl3::keyboard::Scancode;
@@ -60,10 +60,6 @@ const HOT_RESET: usize = CPU_CLOCK + 9;
 const COLD_RESET: usize = CPU_CLOCK + 10;
 /// Percentage points per key press or click on the Volume row.
 const VOLUME_STEP: i16 = 10;
-const KANJI: [&[u8]; 2] = [
-    include_bytes!("../../pc88-machine/assets/kanji1.bin"),
-    include_bytes!("../../pc88-machine/assets/kanji2.bin"),
-];
 
 type DialogResult = Result<Vec<PathBuf>, DialogError>;
 type ImageResult = Result<Vec<MediaImage>, String>;
@@ -960,7 +956,7 @@ pub(crate) fn draw_sjis(
                 b'?'
             };
             let offset = usize::from(code) * 16;
-            for (row, bits) in KANJI[0][offset..offset + 16].iter().enumerate() {
+            for (row, bits) in SUBSTITUTE_KANJI[0][offset..offset + 16].iter().enumerate() {
                 for column in 0..8 {
                     if bits & (0x80 >> column) != 0 {
                         pixels.push(FPoint::new(
@@ -1008,7 +1004,7 @@ fn kanji_glyph(lead: u8, trail: u8) -> Option<&'static [u8]> {
         _ => return None,
     };
     let offset = usize::from(address) * 2;
-    KANJI[rom].get(offset..offset + 32)
+    SUBSTITUTE_KANJI[rom].get(offset..offset + 32)
 }
 
 pub(crate) fn problem(error: impl std::fmt::Display) -> String {
